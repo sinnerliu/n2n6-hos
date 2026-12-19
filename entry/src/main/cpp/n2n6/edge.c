@@ -596,7 +596,11 @@ static int setup_sockets(n2n_edge_t *eee, int local_port) {
         return -1;
     }
 
-    eee->udp_sock6 = open_socket6(local_port, 1 /*bind ANY*/);
+    if (eee->sn_af != AF_INET) {
+        eee->udp_sock6 = open_socket6(local_port, 1 /*bind ANY*/);
+    } else {
+        eee->udp_sock6 = -1;
+    }
     
     int has_ipv4 = (eee->udp_sock != -1);
     int has_ipv6 = 0;
