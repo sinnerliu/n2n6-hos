@@ -191,6 +191,7 @@ struct Index {
   private logSubscriber: commonEventManager.CommonEventSubscriber | null = null;
   private statsSubscriber: commonEventManager.CommonEventSubscriber | null = null;
   private peersSubscriber: commonEventManager.CommonEventSubscriber | null = null;
+  private logScroller: Scroller = new Scroller();
 
   aboutToAppear(): void {
     this.initProfiles();
@@ -392,9 +393,12 @@ struct Index {
       commonEventManager.subscribe(sub, (_e: BusinessError, data) => {
         const msg = data.parameters?.['msg'] as string | undefined;
         if (msg) {
-          this.logs.unshift(msg);
+          this.logs.push(msg);
           if (this.logs.length > 150) {
-            this.logs.pop();
+            this.logs.shift();
+          }
+          if (this.currentTab === 2) {
+            this.logScroller.scrollEdge(Edge.Bottom);
           }
         }
       });
@@ -628,7 +632,7 @@ struct Index {
       return;
     }
     try {
-      const text = this.logs.slice().reverse().join('\n');
+      const text = this.logs.join('\n');
       const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
       pasteboard.getSystemPasteboard().setData(data);
       this.copyTip = '已复制';
@@ -1545,7 +1549,7 @@ struct Index {
       .width('100%')
       .padding({ left: 20, right: 20, top: 14, bottom: 2 })
 
-      Scroll() {
+      Scroll(this.logScroller) {
         Column({ space: 4 }) {
           if (this.logs.length === 0) {
             Text('暂无日志，在“仪表盘”点击连接后这里会显示启动参数与实时运行日志')
@@ -1611,6 +1615,11 @@ struct Index {
       }
       if (index === 1) {
         this.refreshPeers();
+      }
+      if (index === 2) {
+        setTimeout(() => {
+          this.logScroller.scrollEdge(Edge.Bottom);
+        }, 50);
       }
     })
     .width('100%')
