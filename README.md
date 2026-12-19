@@ -1,28 +1,19 @@
 # n2n6-hos
 
-基于 `https://github.com/sinnerliu/n2n6` 移植的 HarmonyOS（鸿蒙 7 / Stage 模型）`n2n6` 虚拟局域网客户端。
+基于 [sinnerliu/n2n6](https://github.com/sinnerliu/n2n6) 移植的 HarmonyOS（鸿蒙 7 / Stage 模型）`n2n6` 虚拟局域网客户端。
 
-## 特性
+## 主要特性
 
-- **双栈核心**：直接内置精简后的 `n2n6`（`2.3_7.1.9`）纯 C 核心，零 OpenSSL / zstd 依赖。
-- **精简裁剪**：移除了 `socks5`、`upnp` 以及其他桌面平台 `tuntap` 源码。
-- **L3 ↔ L2 适配**：内置 `tuntap_ohos.c`，实现 IPv4 ARP 与 IPv6 NDP 的用户态 `tun2tap` 转换。
-- **防回环保护**：外层 `udp_sock` / `udp_sock6` 通过 `vpnConnection.protect()` 保护。
-- **灵活路由**：支持默认网段（`0.0.0.0/0` 及可选 `::/0`）走指定网关，并支持自定义子网路由（`CIDR` 或 `CIDR via 网关`）。
-- **云端打包**：通过 GitHub Actions 在 `ubuntu-latest` 上使用 HarmonyOS Command Line Tools 自动编译 NDK 动态库与 HAP 包。
+- **内置 `n2n6` 纯 C 核心**：基于 `2.3_7.1.9` 精简移植，移除 `socks5`、`upnp` 及桌面平台 `tuntap` 源码，零 OpenSSL / zstd 外部依赖。
+- **双栈隧道与硬件加速**：外层与隧道内均支持 IPv4 / IPv6 双栈；`arm64-v8a` 支持 ARM64 Crypto Extensions 硬件 AES 加速（运行时自动检测，不支持的设备自动回退软件实现），`x86_64` 支持 AES-NI。
+- **用户态 `tun2tap` 适配**：支持 IPv4 ARP（含网关 ARP 预热与快缓存）与 IPv6 NDP 邻居转换，支持自定义子网路由（`CIDR` 或 `CIDR via 网关`）及默认网段走指定网关。
+- **四 Tab 原生界面**：
+  - **仪表盘**：实时上传/下载网速与趋势柱、累计流量、在线设备数、当前配置、虚拟 IP、中心节点与运行时长，底部固定单手连接/停止按钮。
+  - **设备**：通过本地管理端口（`127.0.0.1:5664`）实时查看组网设备列表，区分 P2P 直连与 PsP 中继，IPv6 节点优先展示 IPv6 地址。
+  - **日志**：时间正序自动滚到底部，支持一键复制与清空，并包含路由与加密硬件加速诊断信息。
+  - **配置**：支持多配置管理（新增、编辑、复制、删除确认、本地持久化）、固定 MAC 自动生成、加密方式下拉选择（`ChaCha20` / `AES-CBC` / `Twofish` / `Speck` / `不加密`），以及 `edge.conf` **导入与导出**。
+- **后台保活与省电**：独立 `:vpn` 扩展进程运行，切后台或锁屏自动停止高频 UI 统计刷新，仅保留底层隧道与静态常驻运行通知；支持 Wi-Fi ↔ 4G/5G 网络切换感知。
 
-## 目录结构
+## 重要说明（无签名）
 
-- `entry/src/main/cpp/n2n6/`：精简后的 `n2n6` 核心源码（仅保留最小 `#ifdef __OHOS__` 挂钩）
-- `entry/src/main/cpp/tuntap_ohos.c`：鸿蒙 TUN `fd` 与 L2 以太网帧转换层
-- `entry/src/main/cpp/n2n_runner.c`：`edge` 后台线程与唤醒控制管道
-- `entry/src/main/cpp/napi_init.cpp`：N-API 桥接与线程安全回调
-- `entry/src/main/ets/vpnability/N2nVpnExtAbility.ets`：独立 VPN 扩展进程
-- `entry/src/main/ets/pages/Index.ets`：连接配置、路由设置与运行日志界面
-- `.github/workflows/build-hap.yml`：GitHub Actions 自动打包工作流
-
-## 构建说明
-
-推送到 `main` 分支或在 GitHub 仓库 **Actions** 页面手动触发 **构建鸿蒙 HAP**，构建完成后可在 Artifacts 中下载 `n2n6-hos-unsigned-hap`。
-
-> **提示**：CI 默认产出**未签名 HAP**，如需真机安装，请使用鸿蒙开发者签名证书（`.p12` / `.cer` / `.p7b`）签名后安装。
+本项目仓库及自动打包产物为**未签名 HAP（`*-unsigned.hap`）**，**不包含任何开发者签名证书**，无法直接安装到鸿蒙真机。如需安装使用，请自行使用华为开发者签名材料（`.p12` / `.cer` / `.p7b`）对 HAP 文件进行签名后再安装。
