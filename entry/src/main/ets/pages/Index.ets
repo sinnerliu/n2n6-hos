@@ -420,19 +420,28 @@ struct Index {
   @Builder
   StatusTab() {
     Column({ space: 12 }) {
-      // 顶部标题栏
+      // 顶部紧凑标题栏 + 连接状态徽章
       Row() {
         Text('n2n6')
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor(OHOS_TEXT_PRIMARY)
-        Text('HarmonyOS')
-          .fontSize(12)
-          .fontColor(OHOS_BLUE)
-          .backgroundColor(OHOS_BLUE_SOFT)
-          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-          .borderRadius(10)
-          .margin({ left: 8 })
+        Row({ space: 5 }) {
+          Row()
+            .width(7)
+            .height(7)
+            .borderRadius(4)
+            .backgroundColor(this.isConnected ? '#12B76A' : '#98A2B3')
+          Text(this.statusText)
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.isConnected ? '#027A48' : OHOS_TEXT_SECONDARY)
+        }
+        .padding({ left: 9, right: 10, top: 4, bottom: 4 })
+        .backgroundColor(this.isConnected ? '#ECFDF3' : '#E5E7EB')
+        .borderRadius(12)
+        .margin({ left: 10 })
+
         Blank()
         Text('+ 新建')
           .fontSize(14)
@@ -444,131 +453,33 @@ struct Index {
           })
       }
       .width('100%')
-      .padding({ left: 20, right: 20, top: 14, bottom: 4 })
+      .padding({ left: 20, right: 20, top: 14, bottom: 2 })
 
-      // 鸿蒙卡片：大圆形电源开关 + 当前状态 + 实时网速
-      Column({ space: 12 }) {
-        Stack({ alignContent: Alignment.Center }) {
-          // 外层光环
-          Circle({ width: 132, height: 132 })
-            .fill(this.isConnected ? OHOS_BLUE_SOFT : '#ECEFF3')
-          // 核心按钮
-          Button({ type: ButtonType.Circle }) {
-            Column({ space: 4 }) {
-              Text(this.isConnected ? '已连接' : '连接')
-                .fontSize(20)
-                .fontWeight(FontWeight.Bold)
-                .fontColor('#FFFFFF')
-              Text(this.isConnected ? '点击断开' : '点击启动')
-                .fontSize(11)
-                .fontColor('#E6EEFF')
-            }
-          }
-          .width(104)
-          .height(104)
-          .backgroundColor(this.isConnected ? OHOS_BLUE : '#98A2B3')
-          .shadow({
-            radius: 16,
-            color: this.isConnected ? '#330A59F7' : '#1F000000',
-            offsetY: 6
-          })
-          .onClick(() => this.toggleVpn())
-        }
-        .margin({ top: 4 })
-
-        Text(this.statusText)
-          .fontSize(16)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.isConnected ? OHOS_BLUE : OHOS_TEXT_PRIMARY)
-        Text(this.statusDetail)
-          .fontSize(12)
-          .fontColor(OHOS_TEXT_SECONDARY)
-          .textAlign(TextAlign.Center)
-          .maxLines(2)
-
-        // 上传 / 下载实时速率栏
-        Row() {
-          Column({ space: 2 }) {
-            Text(`↑ ${this.txSpeedText}`)
-              .fontSize(15)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(OHOS_TEXT_PRIMARY)
-            Text(`上传 · 累计 ${this.txTotalText}`)
-              .fontSize(11)
-              .fontColor(OHOS_TEXT_SECONDARY)
-          }
-          .layoutWeight(1)
-
-          Divider()
-            .vertical(true)
-            .height(28)
-            .color('#E4E7EC')
-
-          Column({ space: 2 }) {
-            Text(`↓ ${this.rxSpeedText}`)
-              .fontSize(15)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(OHOS_TEXT_PRIMARY)
-            Text(`下载 · 累计 ${this.rxTotalText}`)
-              .fontSize(11)
-              .fontColor(OHOS_TEXT_SECONDARY)
-          }
-          .layoutWeight(1)
-        }
-        .width('100%')
-        .padding({ top: 10, bottom: 4 })
-        .backgroundColor('#F5F7FA')
-        .borderRadius(14)
-      }
-      .width('calc(100% - 32vp)')
-      .padding({ top: 18, bottom: 18, left: 16, right: 16 })
-      .backgroundColor(OHOS_CARD)
-      .borderRadius(20)
-
-      // 当前配置摘要卡片（点击跳转配置列表）
-      Row() {
-        Column({ space: 4 }) {
-          Text(`当前配置：${this.getActiveProfile().name}`)
-            .fontSize(15)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(OHOS_TEXT_PRIMARY)
-          Text(`${getCipherOption(this.getActiveProfile().cipher).label} · ${formatIpv4Cidr(this.getActiveProfile()) || '未配 IPv4'}`)
-            .fontSize(12)
-            .fontColor(OHOS_TEXT_SECONDARY)
-          Text(`${this.getActiveProfile().supernode || '未填写中心节点'} · ${this.getActiveProfile().enableDefaultRoute ? '默认网段走指定网关' : '仅虚拟网段'}`)
-            .fontSize(12)
-            .fontColor(OHOS_TEXT_SECONDARY)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Text('切换 ›')
-          .fontSize(14)
-          .fontColor(OHOS_BLUE)
-      }
-      .width('calc(100% - 32vp)')
-      .padding({ left: 16, right: 16, top: 14, bottom: 14 })
-      .backgroundColor(OHOS_CARD)
-      .borderRadius(20)
-      .onClick(() => {
-        this.currentTab = 1;
-      })
-
-      // 深色终端日志卡片
+      // 上部主视野：运行日志卡片（占据最大空间）
       Column({ space: 8 }) {
         Row() {
           Text('运行日志')
-            .fontSize(14)
+            .fontSize(15)
             .fontWeight(FontWeight.Medium)
             .fontColor(OHOS_TEXT_PRIMARY)
-          Blank()
+          if (this.statusDetail.length > 0) {
+            Text(`· ${this.statusDetail}`)
+              .fontSize(11)
+              .fontColor(OHOS_TEXT_SECONDARY)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+              .margin({ left: 6, right: 8 })
+          } else {
+            Blank()
+          }
           if (this.copyTip.length > 0) {
             Text(this.copyTip)
               .fontSize(12)
               .fontColor(OHOS_BLUE)
-              .margin({ right: 12 })
+              .margin({ right: 10 })
           }
-          Text('复制日志')
+          Text('复制')
             .fontSize(13)
             .fontColor(OHOS_BLUE)
             .margin({ right: 14 })
@@ -584,9 +495,9 @@ struct Index {
         .padding({ left: 4, right: 4 })
 
         Scroll() {
-          Column({ space: 3 }) {
+          Column({ space: 4 }) {
             if (this.logs.length === 0) {
-              Text('暂无日志，点击“连接”后将显示启动参数与实时日志')
+              Text('暂无日志，点击下方“连接”后将显示启动参数与实时连接日志')
                 .fontSize(12)
                 .fontColor('#98A2B3')
                 .width('100%')
@@ -612,9 +523,121 @@ struct Index {
       .layoutWeight(1)
       .width('calc(100% - 32vp)')
       .padding(12)
-      .margin({ bottom: 10 })
       .backgroundColor(OHOS_CARD)
       .borderRadius(20)
+
+      // 中部：当前配置摘要卡片（点击跳转配置列表）
+      Row() {
+        Column({ space: 4 }) {
+          Row({ space: 6 }) {
+            Text('当前配置')
+              .fontSize(11)
+              .fontColor(OHOS_BLUE)
+              .backgroundColor(OHOS_BLUE_SOFT)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(6)
+            Text(this.getActiveProfile().name)
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(OHOS_TEXT_PRIMARY)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          Text(`${this.getActiveProfile().supernode || '未填写中心节点'}  ·  ${formatIpv4Cidr(this.getActiveProfile()) || '未配 IPv4'}`)
+            .fontSize(12)
+            .fontColor(OHOS_TEXT_SECONDARY)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(`${getCipherOption(this.getActiveProfile().cipher).label}  ·  ${this.getActiveProfile().enableDefaultRoute ? '默认网段走指定网关' : '虚拟网段 / 自定义路由'}`)
+            .fontSize(12)
+            .fontColor(OHOS_TEXT_SECONDARY)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Text('切换 ›')
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(OHOS_BLUE)
+          .margin({ left: 8 })
+      }
+      .width('calc(100% - 32vp)')
+      .padding({ left: 16, right: 16, top: 13, bottom: 13 })
+      .backgroundColor(OHOS_CARD)
+      .borderRadius(20)
+      .onClick(() => {
+        this.currentTab = 1;
+      })
+
+      // 底部拇指热区：左“连接/停止”按钮 + 右“实时速度”卡片
+      Row({ space: 12 }) {
+        Button({ type: ButtonType.Normal }) {
+          Column({ space: 4 }) {
+            Text(this.isConnected ? '停止连接' : '连接')
+              .fontSize(19)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#FFFFFF')
+            Text(this.isConnected ? '点击断开隧道' : '点击启动隧道')
+              .fontSize(11)
+              .fontColor('#E6EEFF')
+          }
+        }
+        .layoutWeight(5)
+        .height(86)
+        .borderRadius(20)
+        .backgroundColor(this.isConnected ? OHOS_DANGER : OHOS_BLUE)
+        .shadow({
+          radius: 14,
+          color: this.isConnected ? '#33E84026' : '#330A59F7',
+          offsetY: 5
+        })
+        .onClick(() => this.toggleVpn())
+
+        Column({ space: 8 }) {
+          Row() {
+            Text('↑ 上传')
+              .fontSize(12)
+              .fontColor(OHOS_TEXT_SECONDARY)
+            Blank()
+            Text(this.txSpeedText)
+              .fontSize(14)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(OHOS_TEXT_PRIMARY)
+          }
+          .width('100%')
+
+          Divider().color('#ECEFF3')
+
+          Row() {
+            Text('↓ 下载')
+              .fontSize(12)
+              .fontColor(OHOS_TEXT_SECONDARY)
+            Blank()
+            Text(this.rxSpeedText)
+              .fontSize(14)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(OHOS_TEXT_PRIMARY)
+          }
+          .width('100%')
+
+          Text(`累计 ↑${this.txTotalText} / ↓${this.rxTotalText}`)
+            .fontSize(10)
+            .fontColor('#98A2B3')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
+        .layoutWeight(6)
+        .height(86)
+        .justifyContent(FlexAlign.Center)
+        .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+        .backgroundColor(OHOS_CARD)
+        .borderRadius(20)
+      }
+      .width('calc(100% - 32vp)')
+      .margin({ bottom: 12 })
     }
     .width('100%')
     .height('100%')
@@ -954,10 +977,15 @@ struct Index {
               Column({ space: 8 }) {
                 Row() {
                   Row({ space: 10 }) {
-                    Circle({ width: 22, height: 22 })
-                      .fill(item.id === this.activeProfileId ? OHOS_BLUE : '#FFFFFF')
-                      .stroke(item.id === this.activeProfileId ? OHOS_BLUE : '#C0C6D0')
-                      .strokeWidth(2)
+                    Row()
+                      .width(22)
+                      .height(22)
+                      .borderRadius(11)
+                      .backgroundColor(item.id === this.activeProfileId ? OHOS_BLUE : '#FFFFFF')
+                      .border({
+                        width: 2,
+                        color: item.id === this.activeProfileId ? OHOS_BLUE : '#C0C6D0'
+                      })
                     Column({ space: 2 }) {
                       Text(item.name)
                         .fontSize(16)
