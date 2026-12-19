@@ -10,6 +10,10 @@
 #define HAS_X86_AESNI 1
 #endif
 
+#if defined(__aarch64__) && (defined(__linux__) || defined(__OHOS__))
+#define HAS_ARM64_AESCE 1
+#endif
+
 #if HAS_X86_AESNI
 #include <wmmintrin.h>
 #include <tmmintrin.h>
@@ -19,6 +23,69 @@
 #else
 #include <cpuid.h>
 #endif
+#endif
+
+#if HAS_ARM64_AESCE
+#include <arm_neon.h>
+#include <sys/auxv.h>
+#ifndef HWCAP_AES
+#define HWCAP_AES (1 << 3)
+#endif
+
+static int detect_arm64_aes(void) {
+    unsigned long hwcap = getauxval(AT_HWCAP);
+    return (hwcap & HWCAP_AES) != 0;
+}
+
+static void arm64_aes_store_rk_be(uint8_t *dst, const uint32_t *rk, int rounds) {
+    int words = (rounds + 1) * 4;
+    for (int i = 0; i < words; i++) {
+        uint32_t v = rk[i];
+        dst[i * 4 + 0] = (uint8_t)(v >> 24);
+        dst[i * 4 + 1] = (uint8_t)(v >> 16);
+        dst[i * 4 + 2] = (uint8_t)(v >> 8);
+        dst[i * 4 + 3] = (uint8_t)(v);
+    }
+}
+
+__attribute__((target("crypto")))
+static void arm64_aes_cbc_encrypt(unsigned char *out, const unsigned char *in, size_t blocks,
+                                  const unsigned char *iv, const n2n_aes_context_t *ctx) {
+    const uint8_t *rk_bytes = ctx->enc_key_ni;
+    uint8x16_t feedback = vld1q_u8(iv);
+    for (size_t i = 0; i < blocks; i++) {
+        uint8x16_t pt = vld1q_u8(&in[i * AES_BLOCK_SIZE]);
+        uint8x16_t state = veorq_u8(pt, feedback);
+        for (int r = 0; r < ctx->Nr - 1; r++) {
+            state = vaeseq_u8(state, vld1q_u8(rk_bytes + r * 16));
+            state = vaesmcq_u8(state);
+        }
+        state = vaeseq_u8(state, vld1q_u8(rk_bytes + (ctx->Nr - 1) * 16));
+        state = veorq_u8(state, vld1q_u8(rk_bytes + ctx->Nr * 16));
+        feedback = state;
+        vst1q_u8(&out[i * AES_BLOCK_SIZE], state);
+    }
+}
+
+__attribute__((target("crypto")))
+static void arm64_aes_cbc_decrypt(unsigned char *out, const unsigned char *in, size_t blocks,
+                                  const unsigned char *iv, const n2n_aes_context_t *ctx) {
+    const uint8_t *rk_bytes = ctx->dec_key_ni;
+    uint8x16_t feedback = vld1q_u8(iv);
+    for (size_t i = 0; i < blocks; i++) {
+        uint8x16_t ct = vld1q_u8(&in[i * AES_BLOCK_SIZE]);
+        uint8x16_t state = ct;
+        for (int r = 0; r < ctx->Nr - 1; r++) {
+            state = vaesdq_u8(state, vld1q_u8(rk_bytes + r * 16));
+            state = vaesimcq_u8(state);
+        }
+        state = vaesdq_u8(state, vld1q_u8(rk_bytes + (ctx->Nr - 1) * 16));
+        state = veorq_u8(state, vld1q_u8(rk_bytes + ctx->Nr * 16));
+        state = veorq_u8(state, feedback);
+        feedback = ct;
+        vst1q_u8(&out[i * AES_BLOCK_SIZE], state);
+    }
+}
 #endif
 
 #if HAS_X86_AESNI
@@ -836,6 +903,13 @@ int n2n_aes_cbc_encrypt (unsigned char *out, const unsigned char *in, size_t in_
     }
 #endif
 
+#if HAS_ARM64_AESCE
+    if (ctx->use_ni) {
+        arm64_aes_cbc_encrypt(out, in, n, iv, ctx);
+        return (int)(n * AES_BLOCK_SIZE);
+    }
+#endif
+
     uint8_t tmp[AES_BLOCK_SIZE];
     size_t i;
 
@@ -873,6 +947,13 @@ int n2n_aes_cbc_decrypt (unsigned char *out, const unsigned char *in, size_t in_
             _mm_storeu_si128((__m128i*)&out[i * AES_BLOCK_SIZE], state);
         }
         return n * AES_BLOCK_SIZE;
+    }
+#endif
+
+#if HAS_ARM64_AESCE
+    if (ctx->use_ni) {
+        arm64_aes_cbc_decrypt(out, in, n, iv, ctx);
+        return (int)(n * AES_BLOCK_SIZE);
     }
 #endif
 
@@ -942,6 +1023,15 @@ int n2n_aes_init (const unsigned char *key, size_t key_size, n2n_aes_context_t *
             }
             dec_rk[(*ctx)->Nr] = enc_rk[0];
         }
+    }
+#elif HAS_ARM64_AESCE
+    (*ctx)->use_ni = detect_arm64_aes();
+    if ((*ctx)->use_ni) {
+        arm64_aes_store_rk_be((*ctx)->enc_key_ni, (*ctx)->enc_rk, (*ctx)->Nr);
+        arm64_aes_store_rk_be((*ctx)->dec_key_ni, (*ctx)->dec_rk, (*ctx)->Nr);
+        traceEvent(TRACE_NORMAL, "AES: ARM64 Crypto Extensions enabled");
+    } else {
+        traceEvent(TRACE_NORMAL, "AES: ARM64 Crypto Extensions not available, fallback to software");
     }
 #else
     (*ctx)->use_ni = 0;
