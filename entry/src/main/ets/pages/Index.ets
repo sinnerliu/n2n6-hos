@@ -15,13 +15,21 @@ import {
   getTraceLevelLabel
 } from '../model/N2nProfile';
 import { loadProfiles, saveProfiles } from '../model/ProfileStore';
-import { EVENT_VPN_STATE, EVENT_VPN_LOG, EVENT_VPN_STATS } from '../vpnability/N2nVpnExtAbility';
+import {
+  EVENT_VPN_STATE,
+  EVENT_VPN_LOG,
+  EVENT_VPN_STATS,
+  EVENT_VPN_PEERS,
+  EVENT_VPN_QUERY_PEERS
+} from '../vpnability/N2nVpnExtAbility';
 
 const OHOS_BLUE = '#0A59F7';
 const OHOS_BLUE_SOFT = '#E5EEFF';
 const OHOS_BG = '#F1F3F5';
 const OHOS_CARD = '#FFFFFF';
 const OHOS_DANGER = '#E84026';
+const OHOS_GREEN = '#12B76A';
+const OHOS_CYAN = '#06AED4';
 const OHOS_TEXT_PRIMARY = '#182431';
 const OHOS_TEXT_SECONDARY = '#667085';
 
@@ -32,10 +40,96 @@ const TRACE_SELECT_OPTIONS: SelectOption[] = TRACE_LEVEL_OPTIONS.map((opt): Sele
   return { value: opt.label };
 });
 
+interface PeerItem {
+  id: string;
+  mac: string;
+  virtIp: string;
+  wanIp: string;
+  version: string;
+  osName: string;
+  mode: string; // 'P2P' | 'PsP'
+}
+
+interface ParsedMgmtInfo {
+  peers: PeerItem[];
+  p2pCount: number;
+  pspCount: number;
+  supernodeInfo: string;
+}
+
+function parseMgmtOutput(raw: string): ParsedMgmtInfo {
+  const result: ParsedMgmtInfo = {
+    peers: [],
+    p2pCount: 0,
+    pspCount: 0,
+    supernodeInfo: ''
+  };
+  if (!raw || raw.trim().length === 0) {
+    return result;
+  }
+
+  let section = '';
+  const lines = raw.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) {
+      continue;
+    }
+    if (line.startsWith('PsP_with:')) {
+      section = 'PsP';
+      continue;
+    }
+    if (line.startsWith('P2P_with:')) {
+      section = 'P2P';
+      continue;
+    }
+    if (line.startsWith('Supernodes')) {
+      section = 'SN';
+      continue;
+    }
+    if (line.startsWith('community:') || line.startsWith('id ') || line.startsWith('---')) {
+      continue;
+    }
+
+    if (section === 'SN') {
+      if (line.includes('|')) {
+        result.supernodeInfo = line.replace(/^l\*\s*\|\s*/, '').trim();
+      }
+      continue;
+    }
+
+    if (section === 'P2P' || section === 'PsP') {
+      const parts = line.split(/\s+/);
+      if (parts.length >= 4) {
+        const mac = parts[1];
+        const virtIp = parts[2];
+        const wanIp = parts[3];
+        const version = parts.length >= 5 ? parts[4] : '-';
+        const osName = parts.length >= 6 ? parts.slice(5).join(' ') : '-';
+        result.peers.push({
+          id: `${section}_${mac}_${virtIp}`,
+          mac: mac,
+          virtIp: virtIp,
+          wanIp: wanIp,
+          version: version,
+          osName: osName,
+          mode: section
+        });
+        if (section === 'P2P') {
+          result.p2pCount++;
+        } else {
+          result.pspCount++;
+        }
+      }
+    }
+  }
+  return result;
+}
+
 @Entry
 @Component
 struct Index {
-  @State currentTab: number = 0;
+  @State currentTab: number = 0; // 0: 仪表盘, 1: 设备, 2: 配置
 
   // 多配置列表与当前选中项
   @State profiles: N2nProfile[] = [cloneProfile(DEFAULT_PROFILE)];
@@ -56,7 +150,7 @@ struct Index {
   @State editCipherIndex: number = 0;
   @State editMtuStr: string = '1290';
   @State editIpv6: string = '';
-  @State editIpFamily: number = 0; // 0 自动 / 4 IPv4 / 6 IPv6
+  @State editIpFamily: number = 0;
   @State editLocalPortStr: string = '0';
   @State editDefaultGateway: string = '';
   @State editDefaultGateway6: string = '';
@@ -71,20 +165,31 @@ struct Index {
 
   // 运行状态与日志
   @State statusText: string = '未连接';
-  @State statusDetail: string = '点击上方按钮启动 n2n6 隧道';
+  @State statusDetail: string = '';
   @State isConnected: boolean = false;
   @State logs: string[] = [];
   @State copyTip: string = '';
+  @State showLogCard: boolean = true;
 
-  // 实时网速与累计流量
+  // 实时网速与流量
   @State txSpeedText: string = '0 B/s';
   @State rxSpeedText: string = '0 B/s';
+  @State txTotalBytes: number = 0;
+  @State rxTotalBytes: number = 0;
   @State txTotalText: string = '0 B';
   @State rxTotalText: string = '0 B';
+  @State speedBars: number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+  // 设备列表（来自管理端口 127.0.0.1:5664）
+  @State peers: PeerItem[] = [];
+  @State p2pCount: number = 0;
+  @State pspCount: number = 0;
+  @State supernodeRuntimeInfo: string = '';
 
   private stateSubscriber: commonEventManager.CommonEventSubscriber | null = null;
   private logSubscriber: commonEventManager.CommonEventSubscriber | null = null;
   private statsSubscriber: commonEventManager.CommonEventSubscriber | null = null;
+  private peersSubscriber: commonEventManager.CommonEventSubscriber | null = null;
 
   aboutToAppear(): void {
     this.initProfiles();
@@ -105,6 +210,10 @@ struct Index {
       commonEventManager.unsubscribe(this.statsSubscriber, () => {});
       this.statsSubscriber = null;
     }
+    if (this.peersSubscriber) {
+      commonEventManager.unsubscribe(this.peersSubscriber, () => {});
+      this.peersSubscriber = null;
+    }
   }
 
   private requestNotificationPermission(): void {
@@ -112,9 +221,7 @@ struct Index {
       const ctx = getContext(this) as common.UIAbilityContext;
       notificationManager.isNotificationEnabled().then((enabled: boolean) => {
         if (!enabled) {
-          notificationManager.requestEnableNotification(ctx).catch((_e: BusinessError) => {
-            // 用户拒绝时忽略
-          });
+          notificationManager.requestEnableNotification(ctx).catch((_e: BusinessError) => {});
         }
       }).catch((_e: BusinessError) => {});
     } catch (_err) {
@@ -143,6 +250,28 @@ struct Index {
       return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
     }
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  private getTxRatioPercent(): number {
+    const total = this.txTotalBytes + this.rxTotalBytes;
+    if (total <= 0) {
+      return 50;
+    }
+    return Math.round((this.txTotalBytes / total) * 100);
+  }
+
+  private getBarHeight(val: number): number {
+    if (val <= 0) {
+      return 3;
+    }
+    let maxVal = 1024;
+    for (let i = 0; i < this.speedBars.length; i++) {
+      if (this.speedBars[i] > maxVal) {
+        maxVal = this.speedBars[i];
+      }
+    }
+    const h = Math.round((val / maxVal) * 44);
+    return Math.max(4, Math.min(44, h));
   }
 
   private async initProfiles(): Promise<void> {
@@ -196,6 +325,7 @@ struct Index {
         if (state === 'running') {
           this.isConnected = true;
           this.statusText = '已连接';
+          this.refreshPeers();
         } else if (state === 'starting') {
           this.statusText = '连接中...';
         } else if (state === 'error') {
@@ -206,6 +336,10 @@ struct Index {
           this.statusText = '未连接';
           this.txSpeedText = '0 B/s';
           this.rxSpeedText = '0 B/s';
+          this.peers = [];
+          this.p2pCount = 0;
+          this.pspCount = 0;
+          this.supernodeRuntimeInfo = '';
         }
         this.statusDetail = detail ?? '';
       });
@@ -223,8 +357,29 @@ struct Index {
         const rxTotal = (data.parameters?.['rxTotal'] as number | undefined) ?? 0;
         this.txSpeedText = this.formatSpeed(txSpeed);
         this.rxSpeedText = this.formatSpeed(rxSpeed);
+        this.txTotalBytes = txTotal;
+        this.rxTotalBytes = rxTotal;
         this.txTotalText = this.formatBytes(txTotal);
         this.rxTotalText = this.formatBytes(rxTotal);
+
+        const nextBars = this.speedBars.slice(1);
+        nextBars.push(txSpeed + rxSpeed);
+        this.speedBars = nextBars;
+      });
+    });
+
+    commonEventManager.createSubscriber({ events: [EVENT_VPN_PEERS] }, (err: BusinessError, sub) => {
+      if (err || !sub) {
+        return;
+      }
+      this.peersSubscriber = sub;
+      commonEventManager.subscribe(sub, (_e: BusinessError, data) => {
+        const raw = (data.parameters?.['raw'] as string | undefined) ?? '';
+        const parsed = parseMgmtOutput(raw);
+        this.peers = parsed.peers;
+        this.p2pCount = parsed.p2pCount;
+        this.pspCount = parsed.pspCount;
+        this.supernodeRuntimeInfo = parsed.supernodeInfo;
       });
     });
 
@@ -243,6 +398,13 @@ struct Index {
         }
       });
     });
+  }
+
+  private refreshPeers(): void {
+    if (!this.isConnected) {
+      return;
+    }
+    commonEventManager.publish(EVENT_VPN_QUERY_PEERS, {}, (_err: BusinessError) => {});
   }
 
   private openEditor(profile: N2nProfile | null): void {
@@ -391,7 +553,7 @@ struct Index {
     if (!this.isConnected) {
       if (!active.supernode.trim()) {
         this.statusText = '配置不完整';
-        this.statusDetail = '请先在“连接配置”中填写中心节点';
+        this.statusDetail = '请先在“配置”中填写中心节点';
         return;
       }
       if (cipherOpt.requireKey && active.key.length === 0) {
@@ -410,7 +572,11 @@ struct Index {
       vpnExtension.stopVpnExtensionAbility(want).then(() => {
         this.isConnected = false;
         this.statusText = '未连接';
-        this.statusDetail = '已断开 n2n6 隧道';
+        this.statusDetail = '';
+        this.peers = [];
+        this.p2pCount = 0;
+        this.pspCount = 0;
+        this.supernodeRuntimeInfo = '';
       }).catch((err: BusinessError) => {
         this.statusDetail = err.message;
       });
@@ -418,9 +584,9 @@ struct Index {
   }
 
   @Builder
-  StatusTab() {
-    Column({ space: 12 }) {
-      // 顶部紧凑标题栏 + 连接状态徽章
+  DashboardTab() {
+    Column() {
+      // 顶部标题栏
       Row() {
         Text('n2n6')
           .fontSize(24)
@@ -431,7 +597,7 @@ struct Index {
             .width(7)
             .height(7)
             .borderRadius(4)
-            .backgroundColor(this.isConnected ? '#12B76A' : '#98A2B3')
+            .backgroundColor(this.isConnected ? OHOS_GREEN : '#98A2B3')
           Text(this.statusText)
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
@@ -448,196 +614,436 @@ struct Index {
           .fontColor(OHOS_BLUE)
           .fontWeight(FontWeight.Medium)
           .onClick(() => {
-            this.currentTab = 1;
+            this.currentTab = 2;
             this.openEditor(null);
           })
       }
       .width('100%')
-      .padding({ left: 20, right: 20, top: 14, bottom: 2 })
+      .padding({ left: 20, right: 20, top: 14, bottom: 8 })
 
-      // 上部主视野：运行日志卡片（占据最大空间）
-      Column({ space: 8 }) {
-        Row() {
-          Text('运行日志')
-            .fontSize(15)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(OHOS_TEXT_PRIMARY)
-          if (this.statusDetail.length > 0) {
-            Text(`· ${this.statusDetail}`)
-              .fontSize(11)
+      // 中部可滚动仪表盘卡片区
+      Scroll() {
+        Column({ space: 12 }) {
+          // 卡片 1：网络速度 + 实时趋势柱
+          Column({ space: 10 }) {
+            Row() {
+              Text('网络速度')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(OHOS_TEXT_PRIMARY)
+              Blank()
+              Text(`↑ ${this.txSpeedText}   ↓ ${this.rxSpeedText}`)
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(OHOS_BLUE)
+            }
+            .width('100%')
+
+            // 简洁实时柱状趋势条
+            Row({ space: 4 }) {
+              ForEach(this.speedBars, (val: number, idx: number) => {
+                Row()
+                  .layoutWeight(1)
+                  .height(this.getBarHeight(val))
+                  .borderRadius(3)
+                  .backgroundColor(val > 0 ? OHOS_GREEN : '#E4E7EC')
+              }, (_v: number, idx: number) => `bar_${idx}`)
+            }
+            .width('100%')
+            .height(48)
+            .alignItems(VerticalAlign.Bottom)
+            .padding({ left: 2, right: 2, bottom: 2 })
+            .border({ width: { bottom: 1.5 }, color: '#12B76A' })
+
+            Row() {
+              Text(`↑ 上传：${this.txSpeedText}`)
+                .fontSize(12)
+                .fontColor(OHOS_TEXT_SECONDARY)
+              Blank()
+              Text(`↓ 下载：${this.rxSpeedText}`)
+                .fontSize(12)
+                .fontColor(OHOS_TEXT_SECONDARY)
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .padding(16)
+          .backgroundColor(OHOS_CARD)
+          .borderRadius(20)
+
+          // 卡片 2：双列（流量统计 / 连接设备）
+          Row({ space: 12 }) {
+            Column({ space: 8 }) {
+              Text('流量统计')
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(OHOS_TEXT_PRIMARY)
+                .width('100%')
+
+              // 比例进度条（青色上传 / 蓝色下载）
+              Row() {
+                Row()
+                  .width(`${this.getTxRatioPercent()}%`)
+                  .height(8)
+                  .backgroundColor(OHOS_CYAN)
+                Row()
+                  .layoutWeight(1)
+                  .height(8)
+                  .backgroundColor(OHOS_BLUE)
+              }
+              .width('100%')
+              .clip(true)
+              .borderRadius(4)
+
+              Text(`↑ 上传：${this.txTotalText}`)
+                .fontSize(12)
+                .fontColor(OHOS_TEXT_SECONDARY)
+                .width('100%')
+              Text(`↓ 下载：${this.rxTotalText}`)
+                .fontSize(12)
+                .fontColor(OHOS_TEXT_SECONDARY)
+                .width('100%')
+            }
+            .layoutWeight(1)
+            .padding(14)
+            .backgroundColor(OHOS_CARD)
+            .borderRadius(20)
+
+            Column({ space: 6 }) {
+              Row() {
+                Text('连接设备')
+                  .fontSize(14)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(OHOS_TEXT_PRIMARY)
+                Blank()
+                Text('›').fontSize(16).fontColor(OHOS_TEXT_SECONDARY)
+              }
+              .width('100%')
+
+              Text(`${this.peers.length} 台`)
+                .fontSize(22)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.isConnected ? OHOS_TEXT_PRIMARY : '#98A2B3')
+                .width('100%')
+
+              Text(`${this.p2pCount} 直连 / ${this.pspCount} 中继`)
+                .fontSize(12)
+                .fontColor(OHOS_TEXT_SECONDARY)
+                .width('100%')
+            }
+            .layoutWeight(1)
+            .padding(14)
+            .backgroundColor(OHOS_CARD)
+            .borderRadius(20)
+            .onClick(() => {
+              this.currentTab = 1;
+              this.refreshPeers();
+            })
+          }
+          .width('100%')
+
+          // 卡片 3：双列（当前配置 / 虚拟 IP）
+          Row({ space: 12 }) {
+            Column({ space: 6 }) {
+              Text('当前配置')
+                .fontSize(13)
+                .fontColor(OHOS_TEXT_SECONDARY)
+                .width('100%')
+              Text(this.getActiveProfile().name)
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(OHOS_TEXT_PRIMARY)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+              Text(getCipherOption(this.getActiveProfile().cipher).label)
+                .fontSize(11)
+                .fontColor(OHOS_BLUE)
+                .width('100%')
+            }
+            .layoutWeight(1)
+            .padding(14)
+            .backgroundColor(OHOS_CARD)
+            .borderRadius(20)
+            .onClick(() => {
+              this.currentTab = 2;
+            })
+
+            Column({ space: 6 }) {
+              Text('虚拟 IP')
+                .fontSize(13)
+                .fontColor(OHOS_TEXT_SECONDARY)
+                .width('100%')
+              Text(this.isConnected ? (formatIpv4Cidr(this.getActiveProfile()) || this.getActiveProfile().ipv6 || '-') : '未连接')
+                .fontSize(15)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.isConnected ? OHOS_TEXT_PRIMARY : '#98A2B3')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+              Text(this.getActiveProfile().enableDefaultRoute ? '默认网段走指定网关' : '虚拟网段 / 自定义')
+                .fontSize(11)
+                .fontColor(OHOS_TEXT_SECONDARY)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+            }
+            .layoutWeight(1)
+            .padding(14)
+            .backgroundColor(OHOS_CARD)
+            .borderRadius(20)
+          }
+          .width('100%')
+
+          // 卡片 4：中心节点
+          Column({ space: 4 }) {
+            Text('中心节点')
+              .fontSize(13)
               .fontColor(OHOS_TEXT_SECONDARY)
+              .width('100%')
+            Text(this.getActiveProfile().supernode || '未配置')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(OHOS_TEXT_PRIMARY)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
-              .margin({ left: 6, right: 8 })
-          } else {
-            Blank()
-          }
-          if (this.copyTip.length > 0) {
-            Text(this.copyTip)
-              .fontSize(12)
-              .fontColor(OHOS_BLUE)
-              .margin({ right: 10 })
-          }
-          Text('复制')
-            .fontSize(13)
-            .fontColor(OHOS_BLUE)
-            .margin({ right: 14 })
-            .onClick(() => this.copyLogs())
-          Text('清空')
-            .fontSize(13)
-            .fontColor(OHOS_TEXT_SECONDARY)
-            .onClick(() => {
-              this.logs = [];
-            })
-        }
-        .width('100%')
-        .padding({ left: 4, right: 4 })
-
-        Scroll() {
-          Column({ space: 4 }) {
-            if (this.logs.length === 0) {
-              Text('暂无日志，点击下方“连接”后将显示启动参数与实时连接日志')
-                .fontSize(12)
-                .fontColor('#98A2B3')
+              .width('100%')
+            if (this.supernodeRuntimeInfo.length > 0) {
+              Text(this.supernodeRuntimeInfo)
+                .fontSize(11)
+                .fontColor(OHOS_GREEN)
                 .width('100%')
-            } else {
-              ForEach(this.logs, (line: string, idx: number) => {
-                Text(line)
-                  .fontSize(11)
-                  .fontFamily('monospace')
-                  .fontColor('#E4E7EC')
-                  .width('100%')
-              }, (line: string, idx: number) => `${idx}_${line}`)
             }
           }
-          .alignItems(HorizontalAlign.Start)
           .width('100%')
+          .padding(14)
+          .backgroundColor(OHOS_CARD)
+          .borderRadius(20)
+
+          // 卡片 5：可折叠运行日志
+          Column({ space: 8 }) {
+            Row() {
+              Text('运行日志')
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(OHOS_TEXT_PRIMARY)
+              if (this.copyTip.length > 0) {
+                Text(this.copyTip)
+                  .fontSize(12)
+                  .fontColor(OHOS_BLUE)
+                  .margin({ left: 8 })
+              }
+              Blank()
+              Text('复制')
+                .fontSize(12)
+                .fontColor(OHOS_BLUE)
+                .margin({ right: 12 })
+                .onClick(() => this.copyLogs())
+              Text('清空')
+                .fontSize(12)
+                .fontColor(OHOS_TEXT_SECONDARY)
+                .margin({ right: 12 })
+                .onClick(() => { this.logs = []; })
+              Text(this.showLogCard ? '收起 ▲' : '展开 ▼')
+                .fontSize(12)
+                .fontColor(OHOS_TEXT_SECONDARY)
+                .onClick(() => { this.showLogCard = !this.showLogCard; })
+            }
+            .width('100%')
+
+            if (this.showLogCard) {
+              Scroll() {
+                Column({ space: 3 }) {
+                  if (this.logs.length === 0) {
+                    Text('暂无日志，点击底部“连接”按钮启动')
+                      .fontSize(12)
+                      .fontColor('#98A2B3')
+                      .width('100%')
+                  } else {
+                    ForEach(this.logs, (line: string, idx: number) => {
+                      Text(line)
+                        .fontSize(11)
+                        .fontFamily('monospace')
+                        .fontColor('#E4E7EC')
+                        .width('100%')
+                    }, (line: string, idx: number) => `${idx}_${line}`)
+                  }
+                }
+                .alignItems(HorizontalAlign.Start)
+                .width('100%')
+              }
+              .height(160)
+              .width('100%')
+              .padding(10)
+              .backgroundColor('#181A20')
+              .borderRadius(14)
+            }
+          }
+          .width('100%')
+          .padding(14)
+          .backgroundColor(OHOS_CARD)
+          .borderRadius(20)
+        }
+        .padding({ left: 16, right: 16, bottom: 12 })
+      }
+      .layoutWeight(1)
+
+      // 最底部固定一行：单手操作大按钮（连接 / 停止连接）
+      Column() {
+        Button(this.isConnected ? '停止连接' : '连接')
+          .width('100%')
+          .height(50)
+          .fontSize(17)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#FFFFFF')
+          .backgroundColor(this.isConnected ? OHOS_DANGER : OHOS_BLUE)
+          .borderRadius(25)
+          .shadow({
+            radius: 12,
+            color: this.isConnected ? '#33E84026' : '#330A59F7',
+            offsetY: 4
+          })
+          .onClick(() => this.toggleVpn())
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 8, bottom: 10 })
+      .backgroundColor('#F8F9FB')
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(OHOS_BG)
+  }
+
+  @Builder
+  DevicesTab() {
+    Column() {
+      Row() {
+        Column({ space: 2 }) {
+          Text('设备')
+            .fontSize(24)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(OHOS_TEXT_PRIMARY)
+          Text(this.isConnected
+            ? `在线 ${this.peers.length} 台 · ${this.p2pCount} 直连 / ${this.pspCount} 中继`
+            : '未连接')
+            .fontSize(12)
+            .fontColor(OHOS_TEXT_SECONDARY)
+        }
+        .alignItems(HorizontalAlign.Start)
+        Blank()
+        if (this.isConnected) {
+          Button('刷新')
+            .height(34)
+            .fontSize(13)
+            .fontColor(OHOS_BLUE)
+            .backgroundColor(OHOS_BLUE_SOFT)
+            .borderRadius(17)
+            .onClick(() => this.refreshPeers())
+        }
+      }
+      .width('100%')
+      .padding({ left: 20, right: 20, top: 14, bottom: 10 })
+
+      if (!this.isConnected) {
+        Column({ space: 12 }) {
+          Column() {
+            Text('⦸')
+              .fontSize(34)
+              .fontColor('#F59E0B')
+          }
+          .width(76)
+          .height(76)
+          .borderRadius(20)
+          .backgroundColor('#FEF3C7')
+          .justifyContent(FlexAlign.Center)
+
+          Text('未加入任何组网')
+            .fontSize(18)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(OHOS_TEXT_PRIMARY)
+          Text('请先在“仪表盘”页面点击底部“连接”')
+            .fontSize(13)
+            .fontColor(OHOS_TEXT_SECONDARY)
         }
         .layoutWeight(1)
         .width('100%')
-        .padding(12)
-        .backgroundColor('#181A20')
-        .borderRadius(14)
-      }
-      .layoutWeight(1)
-      .width('calc(100% - 32vp)')
-      .padding(12)
-      .backgroundColor(OHOS_CARD)
-      .borderRadius(20)
-
-      // 中部：当前配置摘要卡片（点击跳转配置列表）
-      Row() {
-        Column({ space: 4 }) {
-          Row({ space: 6 }) {
-            Text('当前配置')
-              .fontSize(11)
-              .fontColor(OHOS_BLUE)
-              .backgroundColor(OHOS_BLUE_SOFT)
-              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-              .borderRadius(6)
-            Text(this.getActiveProfile().name)
-              .fontSize(15)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(OHOS_TEXT_PRIMARY)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          Text(`${this.getActiveProfile().supernode || '未填写中心节点'}  ·  ${formatIpv4Cidr(this.getActiveProfile()) || '未配 IPv4'}`)
-            .fontSize(12)
-            .fontColor(OHOS_TEXT_SECONDARY)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(`${getCipherOption(this.getActiveProfile().cipher).label}  ·  ${this.getActiveProfile().enableDefaultRoute ? '默认网段走指定网关' : '虚拟网段 / 自定义路由'}`)
-            .fontSize(12)
-            .fontColor(OHOS_TEXT_SECONDARY)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Text('切换 ›')
-          .fontSize(14)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(OHOS_BLUE)
-          .margin({ left: 8 })
-      }
-      .width('calc(100% - 32vp)')
-      .padding({ left: 16, right: 16, top: 13, bottom: 13 })
-      .backgroundColor(OHOS_CARD)
-      .borderRadius(20)
-      .onClick(() => {
-        this.currentTab = 1;
-      })
-
-      // 底部拇指热区：左“连接/停止”按钮 + 右“实时速度”卡片
-      Row({ space: 12 }) {
-        Button({ type: ButtonType.Normal }) {
-          Column({ space: 4 }) {
-            Text(this.isConnected ? '停止连接' : '连接')
-              .fontSize(19)
-              .fontWeight(FontWeight.Bold)
-              .fontColor('#FFFFFF')
-            Text(this.isConnected ? '点击断开隧道' : '点击启动隧道')
-              .fontSize(11)
-              .fontColor('#E6EEFF')
-          }
-        }
-        .layoutWeight(5)
-        .height(86)
-        .borderRadius(20)
-        .backgroundColor(this.isConnected ? OHOS_DANGER : OHOS_BLUE)
-        .shadow({
-          radius: 14,
-          color: this.isConnected ? '#33E84026' : '#330A59F7',
-          offsetY: 5
-        })
-        .onClick(() => this.toggleVpn())
-
-        Column({ space: 8 }) {
-          Row() {
-            Text('↑ 上传')
-              .fontSize(12)
-              .fontColor(OHOS_TEXT_SECONDARY)
-            Blank()
-            Text(this.txSpeedText)
-              .fontSize(14)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(OHOS_TEXT_PRIMARY)
-          }
-          .width('100%')
-
-          Divider().color('#ECEFF3')
-
-          Row() {
-            Text('↓ 下载')
-              .fontSize(12)
-              .fontColor(OHOS_TEXT_SECONDARY)
-            Blank()
-            Text(this.rxSpeedText)
-              .fontSize(14)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(OHOS_TEXT_PRIMARY)
-          }
-          .width('100%')
-
-          Text(`累计 ↑${this.txTotalText} / ↓${this.rxTotalText}`)
-            .fontSize(10)
-            .fontColor('#98A2B3')
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .width('100%')
-        }
-        .layoutWeight(6)
-        .height(86)
         .justifyContent(FlexAlign.Center)
-        .padding({ left: 14, right: 14, top: 8, bottom: 8 })
-        .backgroundColor(OHOS_CARD)
-        .borderRadius(20)
+      } else if (this.peers.length === 0) {
+        Column({ space: 10 }) {
+          Text('暂未发现其他在线设备')
+            .fontSize(16)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(OHOS_TEXT_PRIMARY)
+          Text('已通过管理端口 5664 查询，稍后点“刷新”重试')
+            .fontSize(12)
+            .fontColor(OHOS_TEXT_SECONDARY)
+        }
+        .layoutWeight(1)
+        .width('100%')
+        .justifyContent(FlexAlign.Center)
+      } else {
+        Scroll() {
+          Column({ space: 10 }) {
+            if (this.supernodeRuntimeInfo.length > 0) {
+              Column({ space: 4 }) {
+                Text('当前中心节点')
+                  .fontSize(12)
+                  .fontColor(OHOS_TEXT_SECONDARY)
+                Text(this.supernodeRuntimeInfo)
+                  .fontSize(12)
+                  .fontFamily('monospace')
+                  .fontColor(OHOS_BLUE)
+              }
+              .width('100%')
+              .padding(12)
+              .backgroundColor(OHOS_BLUE_SOFT)
+              .borderRadius(14)
+              .alignItems(HorizontalAlign.Start)
+            }
+
+            ForEach(this.peers, (peer: PeerItem) => {
+              Column({ space: 6 }) {
+                Row() {
+                  Text(peer.virtIp === '-' ? '待识别虚拟 IP' : peer.virtIp)
+                    .fontSize(16)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(OHOS_TEXT_PRIMARY)
+                  Blank()
+                  Text(peer.mode === 'P2P' ? 'P2P 直连' : 'PsP 中继')
+                    .fontSize(11)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(peer.mode === 'P2P' ? '#027A48' : '#B54708')
+                    .backgroundColor(peer.mode === 'P2P' ? '#ECFDF3' : '#FEF3C7')
+                    .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                    .borderRadius(10)
+                }
+                .width('100%')
+
+                Text(`MAC：${peer.mac}`)
+                  .fontSize(12)
+                  .fontFamily('monospace')
+                  .fontColor(OHOS_TEXT_SECONDARY)
+                  .width('100%')
+                Text(`WAN：${peer.wanIp}`)
+                  .fontSize(12)
+                  .fontFamily('monospace')
+                  .fontColor(OHOS_TEXT_SECONDARY)
+                  .width('100%')
+                Text(`版本：${peer.version}  ·  系统：${peer.osName}`)
+                  .fontSize(11)
+                  .fontColor('#98A2B3')
+                  .width('100%')
+              }
+              .width('100%')
+              .padding(14)
+              .backgroundColor(OHOS_CARD)
+              .borderRadius(18)
+            }, (peer: PeerItem) => `${peer.id}_${peer.wanIp}`)
+          }
+          .padding({ left: 16, right: 16, bottom: 20 })
+        }
+        .layoutWeight(1)
       }
-      .width('calc(100% - 32vp)')
-      .margin({ bottom: 12 })
     }
     .width('100%')
     .height('100%')
@@ -665,7 +1071,6 @@ struct Index {
   @Builder
   ProfileEditor() {
     Column() {
-      // 顶部栏
       Row() {
         Button('取消')
           .height(34)
@@ -673,9 +1078,7 @@ struct Index {
           .fontColor(OHOS_TEXT_SECONDARY)
           .backgroundColor('#E5E7EB')
           .borderRadius(17)
-          .onClick(() => {
-            this.isEditing = false;
-          })
+          .onClick(() => { this.isEditing = false; })
         Blank()
         Text(this.isCreating ? '新增配置' : '更新配置')
           .fontSize(18)
@@ -705,7 +1108,6 @@ struct Index {
               .borderRadius(12)
           }
 
-          // 基础连接分组卡片（仅 n2n6，无需版本选择）
           Column({ space: 12 }) {
             Text('基础连接 (n2n6)')
               .fontSize(14)
@@ -749,7 +1151,6 @@ struct Index {
           .backgroundColor(OHOS_CARD)
           .borderRadius(20)
 
-          // 可折叠“更多设置”卡片
           Column({ space: 12 }) {
             Row() {
               Text('更多设置')
@@ -762,9 +1163,7 @@ struct Index {
                 .fontColor(OHOS_BLUE)
             }
             .width('100%')
-            .onClick(() => {
-              this.showMoreSettings = !this.showMoreSettings;
-            })
+            .onClick(() => { this.showMoreSettings = !this.showMoreSettings; })
 
             if (this.showMoreSettings) {
               Column({ space: 6 }) {
@@ -776,9 +1175,7 @@ struct Index {
                   .height(42)
                   .backgroundColor('#F5F7FA')
                   .borderRadius(12)
-                  .onSelect((index: number) => {
-                    this.editCipherIndex = index;
-                  })
+                  .onSelect((index: number) => { this.editCipherIndex = index; })
               }
               .width('100%')
 
@@ -813,7 +1210,6 @@ struct Index {
               this.FormField('IPv6 地址/前缀（可选）', '例如 fd00::10/64', this.editIpv6,
                 (v) => { this.editIpv6 = v; })
 
-              // 中心节点 DNS 地址族（鸿蒙分段单选风格）
               Column({ space: 6 }) {
                 Text('中心节点 DNS 地址族')
                   .fontSize(12)
@@ -852,6 +1248,7 @@ struct Index {
                 (v) => { this.editDefaultGateway6 = v; })
               this.FormField('DNS 服务器 IP（可选）', '多个用逗号分隔', this.editDnsServer,
                 (v) => { this.editDnsServer = v; })
+
               Column({ space: 6 }) {
                 Text('MAC 地址').fontSize(12).fontColor(OHOS_TEXT_SECONDARY).alignSelf(ItemAlign.Start)
                 Row({ space: 8 }) {
@@ -867,9 +1264,7 @@ struct Index {
                     .fontColor(OHOS_BLUE)
                     .backgroundColor(OHOS_BLUE_SOFT)
                     .borderRadius(12)
-                    .onClick(() => {
-                      this.editMac = generateRandomMac();
-                    })
+                    .onClick(() => { this.editMac = generateRandomMac(); })
                 }
                 .width('100%')
               }
@@ -890,7 +1285,7 @@ struct Index {
                   .fontColor(OHOS_TEXT_SECONDARY)
                   .alignSelf(ItemAlign.Start)
                 TextArea({
-                  placeholder: '例如：\n192.168.1.0/24\n10.10.0.0/16 via 192.168.163.8',
+                  placeholder: '例如：\n192.168.1.0/24 via 192.168.163.8',
                   text: this.editCustomRoutes
                 })
                   .backgroundColor('#F5F7FA')
@@ -927,9 +1322,7 @@ struct Index {
                   .height(42)
                   .backgroundColor('#F5F7FA')
                   .borderRadius(12)
-                  .onSelect((index: number) => {
-                    this.editTraceLevelIndex = index;
-                  })
+                  .onSelect((index: number) => { this.editTraceLevelIndex = index; })
               }
               .width('100%')
             }
@@ -955,7 +1348,7 @@ struct Index {
     } else {
       Column({ space: 12 }) {
         Row() {
-          Text('连接配置')
+          Text('配置')
             .fontSize(24)
             .fontWeight(FontWeight.Bold)
             .fontColor(OHOS_TEXT_PRIMARY)
@@ -1053,19 +1446,27 @@ struct Index {
   build() {
     Tabs({ barPosition: BarPosition.End, index: this.currentTab }) {
       TabContent() {
-        this.StatusTab()
+        this.DashboardTab()
       }
-      .tabBar('运行状态')
+      .tabBar('仪表盘')
+
+      TabContent() {
+        this.DevicesTab()
+      }
+      .tabBar('设备')
 
       TabContent() {
         this.ConfigTab()
       }
-      .tabBar('连接配置')
+      .tabBar('配置')
     }
     .barMode(BarMode.Fixed)
     .barBackgroundColor('#FFFFFF')
     .onChange((index: number) => {
       this.currentTab = index;
+      if (index === 1) {
+        this.refreshPeers();
+      }
     })
     .width('100%')
     .height('100%')

@@ -20,6 +20,8 @@ const NOTIFY_ID = 2026;
 export const EVENT_VPN_STATE = 'com.sinnerliu.n2n6hos.VPN_STATE';
 export const EVENT_VPN_LOG = 'com.sinnerliu.n2n6hos.VPN_LOG';
 export const EVENT_VPN_STATS = 'com.sinnerliu.n2n6hos.VPN_STATS';
+export const EVENT_VPN_PEERS = 'com.sinnerliu.n2n6hos.VPN_PEERS';
+export const EVENT_VPN_QUERY_PEERS = 'com.sinnerliu.n2n6hos.VPN_QUERY_PEERS';
 
 function formatRate(bytesPerSec: number): string {
   if (bytesPerSec < 1024) {
@@ -41,9 +43,11 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
   private tickCount: number = 0;
   private currentProfileName: string = '默认配置';
   private currentVirtualIp: string = '';
+  private querySub: commonEventManager.CommonEventSubscriber | null = null;
 
   onCreate(want: Want): void {
     hilog.info(DOMAIN, TAG, 'N2nVpnExtAbility onCreate');
+    this.registerPeerQueryListener();
     const profileJson = want.parameters?.['profile'] as string | undefined;
     let profile: N2nProfile = DEFAULT_PROFILE;
     if (profileJson) {
@@ -90,6 +94,33 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
       }
     }, (_err: BusinessError) => {
       // 忽略统计广播异常
+    });
+  }
+
+  private emitPeersFromMgmt(): void {
+    try {
+      const raw = n2nNative.queryMgmt();
+      commonEventManager.publish(EVENT_VPN_PEERS, {
+        parameters: {
+          raw: raw
+        }
+      }, (_err: BusinessError) => {
+        // 忽略设备列表广播异常
+      });
+    } catch (_err) {
+      // 忽略查询异常
+    }
+  }
+
+  private registerPeerQueryListener(): void {
+    commonEventManager.createSubscriber({ events: [EVENT_VPN_QUERY_PEERS] }, (err: BusinessError, sub) => {
+      if (err || !sub) {
+        return;
+      }
+      this.querySub = sub;
+      commonEventManager.subscribe(sub, (_e: BusinessError) => {
+        this.emitPeersFromMgmt();
+      });
     });
   }
 
@@ -141,9 +172,10 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
 
       this.emitStats(txSpeed, rxSpeed, s.txBytes, s.rxBytes);
 
-      // 每 3 秒更新一次通知栏，兼顾保活提示与省电
+      // 每 3 秒更新一次通知栏和设备列表，兼顾保活提示与省电
       if (this.tickCount % 3 === 0) {
         this.publishRunningNotification(txSpeed, rxSpeed);
+        this.emitPeersFromMgmt();
       }
     }, 1000);
   }
@@ -299,6 +331,10 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
     hilog.info(DOMAIN, TAG, 'N2nVpnExtAbility onDestroy');
     this.stopStatsLoop();
     this.cancelRunningNotification();
+    if (this.querySub) {
+      commonEventManager.unsubscribe(this.querySub, () => {});
+      this.querySub = null;
+    }
     n2nNative.stopEdge();
     if (this.vpnConn) {
       this.vpnConn.destroy().catch((err: BusinessError) => {

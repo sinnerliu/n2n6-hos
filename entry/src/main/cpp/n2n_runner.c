@@ -1,13 +1,17 @@
 #define _POSIX_C_SOURCE 200809L
 #include "n2n_runner.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <hilog/log.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #define LOG_DOMAIN 0xFF00
@@ -110,6 +114,62 @@ void n2n_ohos_get_stats(n2n_ohos_stats_t *out_stats) {
 
 int n2n_ohos_is_running(void) {
     return g_is_running;
+}
+
+int n2n_ohos_query_mgmt(char *out_buf, size_t out_size) {
+    if (!out_buf || out_size < 2) {
+        return -1;
+    }
+    out_buf[0] = '\0';
+    if (!g_is_running) {
+        return 0;
+    }
+
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(5664); /* N2N_EDGE_MGMT_PORT */
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    const char *req = "status\n";
+    if (sendto(fd, req, strlen(req), 0, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+
+    size_t used = 0;
+    char tmp[1500];
+    while (used < out_size - 1) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fd, &rfds);
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 180000; /* 180ms 内收齐所有回包 */
+        int rc = select(fd + 1, &rfds, NULL, NULL, &tv);
+        if (rc <= 0) {
+            break;
+        }
+        ssize_t n = recv(fd, tmp, sizeof(tmp) - 1, 0);
+        if (n <= 0) {
+            break;
+        }
+        size_t copy_len = (size_t)n;
+        if (copy_len > out_size - 1 - used) {
+            copy_len = out_size - 1 - used;
+        }
+        memcpy(out_buf + used, tmp, copy_len);
+        used += copy_len;
+        out_buf[used] = '\0';
+    }
+
+    close(fd);
+    return (int)used;
 }
 
 static void add_arg(char **argv, int *argc, int max_args, const char *val) {

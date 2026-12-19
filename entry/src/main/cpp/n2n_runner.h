@@ -1,6 +1,7 @@
 #ifndef N2N_RUNNER_H
 #define N2N_RUNNER_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -48,6 +49,7 @@ int n2n_ohos_start(const n2n_ohos_config_t *cfg);
 void n2n_ohos_stop(void);
 int n2n_ohos_is_running(void);
 void n2n_ohos_get_stats(n2n_ohos_stats_t *out_stats);
+int n2n_ohos_query_mgmt(char *out_buf, size_t out_size);
 
 /* 供 tuntap_ohos.c 与 n2n6 内部调用 */
 int n2n_ohos_get_tun_fd(void);

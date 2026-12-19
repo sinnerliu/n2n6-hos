@@ -36,3 +36,4 @@ export const startEdge: (config: EdgeConfig, tunFd: number, callbacks?: EdgeCall
 export const stopEdge: () => void;
 export const isRunning: () => boolean;
 export const getStats: () => EdgeStats;
+export const queryMgmt: () => string;

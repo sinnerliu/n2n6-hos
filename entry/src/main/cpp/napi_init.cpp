@@ -306,6 +306,19 @@ static napi_value GetStats(napi_env env, napi_callback_info info) {
     return obj;
 }
 
+static napi_value QueryMgmt(napi_env env, napi_callback_info info) {
+    (void)info;
+    char buf[16384];
+    int len = n2n_ohos_query_mgmt(buf, sizeof(buf));
+    napi_value out;
+    if (len > 0) {
+        napi_create_string_utf8(env, buf, static_cast<size_t>(len), &out);
+    } else {
+        napi_create_string_utf8(env, "", 0, &out);
+    }
+    return out;
+}
+
 EXTERN_C_START
 static napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
@@ -313,6 +326,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"stopEdge", nullptr, StopEdge, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"isRunning", nullptr, IsRunning, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getStats", nullptr, GetStats, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"queryMgmt", nullptr, QueryMgmt, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;
