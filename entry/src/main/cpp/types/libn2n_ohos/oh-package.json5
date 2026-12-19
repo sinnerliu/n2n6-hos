@@ -1,0 +1,6 @@
+{
+  "name": "libn2n_ohos.so",
+  "types": "./Index.d.ts",
+  "version": "1.0.0",
+  "description": "n2n6 Native N-API 模块"
+}

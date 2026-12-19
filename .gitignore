@@ -1,0 +1,12 @@
+node_modules/
+.hvigor/
+build/
+entry/build/
+.cxx/
+entry/.cxx/
+local.properties
+oh_modules/
+entry/oh_modules/
+*.log
+.DS_Store
+Thumbs.db

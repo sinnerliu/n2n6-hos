@@ -1,0 +1,59 @@
+cmake_minimum_required(VERSION 3.5.0)
+project(n2n_ohos LANGUAGES C CXX)
+
+set(NATIVERENDER_ROOT_PATH ${CMAKE_CURRENT_SOURCE_DIR})
+
+add_definitions(
+    -D__OHOS__
+    -DN2N_NO_SOCKS5
+    -DN2N_NO_UPNP
+    -DN2N_HAVE_AES
+    -DN2N_HAVE_CC20
+    -DN2N_VERSION=\"2.3_7.1.9\"
+    -DN2N_OSNAME=\"HarmonyOS\"
+)
+
+include_directories(
+    ${NATIVERENDER_ROOT_PATH}
+    ${NATIVERENDER_ROOT_PATH}/n2n6
+)
+
+set(N2N6_SOURCES
+    n2n6/aes.c
+    n2n6/cc20.c
+    n2n6/edge.c
+    n2n6/minilzo.c
+    n2n6/n2n.c
+    n2n6/n2n_keyfile.c
+    n2n6/pearson.c
+    n2n6/sha.c
+    n2n6/speck.c
+    n2n6/transform_aes.c
+    n2n6/transform_cc20.c
+    n2n6/transform_null.c
+    n2n6/transform_speck.c
+    n2n6/transform_tf.c
+    n2n6/twofish.c
+    n2n6/version.c
+    n2n6/wire.c
+)
+
+add_library(n2n_ohos SHARED
+    napi_init.cpp
+    n2n_runner.c
+    tuntap_ohos.c
+    ${N2N6_SOURCES}
+)
+
+set_source_files_properties(
+    ${N2N6_SOURCES}
+    n2n_runner.c
+    tuntap_ohos.c
+    PROPERTIES COMPILE_FLAGS "-std=c99 -fno-strict-aliasing -ffunction-sections -fdata-sections"
+)
+
+target_link_libraries(n2n_ohos PUBLIC
+    libace_napi.z.so
+    libhilog_ndk.z.so
+    pthread
+)

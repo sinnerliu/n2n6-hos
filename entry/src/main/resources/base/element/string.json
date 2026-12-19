@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "n2n6 虚拟局域网客户端主模块"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "n2n6 客户端主界面"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "n2n6"
+    },
+    {
+      "name": "vpn_ext_desc",
+      "value": "n2n6 VPN 隧道扩展服务"
+    }
+  ]
+}

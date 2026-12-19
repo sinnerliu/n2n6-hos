@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "n2n6 鸿蒙入口模块",
+  "main": "",
+  "author": "sinnerliu",
+  "license": "GPL-3.0",
+  "dependencies": {
+    "libn2n_ohos.so": "file:./src/main/cpp/types/libn2n_ohos"
+  }
+}

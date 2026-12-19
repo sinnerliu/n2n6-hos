@@ -1,0 +1,5548 @@
+/**
+ * (C) 2007-09 - Luca Deri <deri@ntop.org>
+ *               Richard Andrews <andrews@ntop.org>
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not see see <http://www.gnu.org/licenses/>
+ *
+ * Code contributions courtesy of:
+ * Don Bindner <don.bindner@gmail.com>
+ * Sylwester Sosnowski <syso-n2n@no-route.org>
+ * Wilfried "Wonka" Klaebe
+ * Lukasz Taczuk
+ *
+ */
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include "n2n.h"
+#include "n2n_transforms.h"
+#include "speck.h"
+#include "pearson.h"
+#include "assert.h"
+#include "minilzo.h"
+#include "random.h"
+#include "string.h"
+#ifndef N2N_NO_UPNP
+#include "upnp.h"
+#endif
+#ifndef N2N_NO_SOCKS5
+#include "socks5.h"
+#endif
+#ifdef __OHOS__
+extern int n2n_ohos_get_wake_fd(void);
+extern void n2n_ohos_report_state(const char *state, const char *detail);
+#endif
+
+#ifdef _WIN32
+#include <iphlpapi.h>
+#include <windns.h>
+#pragma comment(lib, "dnsapi.lib")
+/* Interface types for filtering virtual interfaces */
+#ifndef IF_TYPE_PPP
+#define IF_TYPE_PPP 23
+#endif
+#ifndef IF_TYPE_TUNNEL
+#define IF_TYPE_TUNNEL 131
+#endif
+#else
+#include <resolv.h>
+#endif
+
+/* reallocarray compatibility for older glibc versions */
+#ifndef HAVE_REALLOCARRAY
+#define reallocarray(p, n, s) realloc((p), (n) * (s))
+#endif
+
+#define SOCKET_TIMEOUT_INTERVAL_SECS    1    /* sec */
+#define REGISTER_SUPER_INTERVAL_DFL     60   /* sec */
+#define REGISTER_SUPER_INTERVAL_MIN     30   /* sec */
+#define REGISTER_SUPER_INTERVAL_MAX     120  /* sec */
+#define IFACE_UPDATE_INTERVAL           (30) /* sec. How long it usually takes to get an IP lease. */
+#define TRANSOP_TICK_INTERVAL           (10) /* sec */
+#define PUNCH_TIMEOUT                   7    /* sec: give up hole-punch after this */
+
+/** maximum length of command line arguments */
+#define MAX_CMDLINE_BUFFER_LENGTH       4096
+
+/** maximum length of a line in the configuration file */
+#define MAX_CONFFILE_LINE_LENGTH        1024
+
+#define N2N_PATHNAME_MAXLEN             256
+#define N2N_MAX_TRANSFORMS              16
+#define N2N_EDGE_MGMT_PORT              5664
+
+/** Positions in the transop array where various transforms are stored.
+ *
+ *  Used by transop_enum_to_index(). See also the transform enumerations in
+ *  n2n_transforms.h */
+#define N2N_TRANSOP_NULL_IDX    0
+#define N2N_TRANSOP_TF_IDX      1
+#define N2N_TRANSOP_AESCBC_IDX  2
+#define N2N_TRANSOP_CC20_IDX    3
+#define N2N_TRANSOP_SPECK_IDX   4
+
+
+
+/* ******************************************************* */
+
+#define N2N_EDGE_SN_HOST_SIZE   48
+
+typedef char n2n_sn_name_t[N2N_EDGE_SN_HOST_SIZE];
+
+#define N2N_EDGE_NUM_SUPERNODES 3
+#define N2N_EDGE_SUP_ATTEMPTS   3       /* Number of failed attmpts before moving on to next supernode. */
+
+/* Portable temporary buffer macros - avoids C99 compound literals which
+ * cause issues on older ARM compilers (GCC 4.x / ARMv5). */
+#define MACSTR_TMP(var)      macstr_t var; memset(var, 0, sizeof(var))
+#define SOCKSTR_TMP(var)     n2n_sock_str_t var; memset(var, 0, sizeof(var))
+
+/* Format a peer identifier: virtual IP if known, otherwise MAC address.
+ * buf must be at least INET_ADDRSTRLEN bytes; macstr_t (18 bytes) is sufficient. */
+#define PEER_ID(buf, peer) peer_id_str_impl((buf), (peer)->assigned_ip, (peer)->mac_addr)
+static inline const char * peer_id_str_impl(char *buf, uint32_t assigned_ip, const uint8_t *mac) {
+    if (assigned_ip != 0) {
+        struct in_addr a;
+        a.s_addr = htonl(assigned_ip);
+        inet_ntop(AF_INET, &a, buf, INET_ADDRSTRLEN);
+        return buf;
+    }
+    return macaddr_str(buf, mac);
+}
+
+static int default_ip_assignment = 0;
+static int initial_connection_complete = 0;
+
+/* Global flag set by signal handler to request graceful shutdown */
+volatile int g_edge_running = 1;
+
+#ifndef _WIN32
+#include <signal.h>
+static void edge_signal_handler(int sig) {
+    (void)sig;
+    g_edge_running = 0;
+}
+#endif
+
+/** Main structure type for edge. */
+struct n2n_edge
+{
+    int                 daemon;                 /**< Non-zero if edge should detach and run in the background. */
+    uint8_t             re_resolve_supernode_ip;
+
+    n2n_sock_t          supernode;
+    n2n_sock_t          supernode_alt;          /**< Alternate address family for supernode (family=0 if unavailable) */
+
+    size_t              sn_idx;                 /**< Currently active supernode. */
+    size_t              sn_num;                 /**< Number of supernode addresses defined. */
+    n2n_sn_name_t       sn_ip_array[N2N_EDGE_NUM_SUPERNODES];
+    int                 sn_af;
+    int                 sn_wait;                /**< Whether we are waiting for a supernode response. */
+
+    n2n_community_t     community_name;         /**< The community. 16 full octets. */
+    char                keyschedule[N2N_PATHNAME_MAXLEN];
+    int                 null_transop;           /**< Only allowed if no key sources defined. */
+    char                supernode_version[16];
+
+    SOCKET              udp_sock;                /**< IPv4 UDP socket */
+    SOCKET              udp_sock6;               /**< IPv6 UDP socket (-1 if unavailable) */
+    SOCKET              mgmt_sock;               /**< socket for status info. */
+
+    tuntap_dev          device;                 /**< All about the TUNTAP device */
+    int                 dyn_ip_mode;            /**< Interface IP address is dynamically allocated, eg. DHCP. */
+    int                 allow_routing;          /**< Accept packet no to interface address. */
+    int                 drop_multicast;         /**< Multicast ethernet addresses. */
+
+    n2n_trans_op_t      transop[N2N_MAX_TRANSFORMS]; /* one for each transform at fixed positions */
+    size_t              tx_transop_idx;         /**< The transop to use when encoding. */
+
+    struct peer_info *  known_peers;            /**< Edges we are connected to. */
+    struct peer_info *  pending_peers;          /**< Edges we have tried to register with. */
+#ifdef _WIN32
+    CRITICAL_SECTION    peers_lock;             /**< Protect known_peers/pending_peers from tunReadThread vs main thread */
+#endif
+    time_t              last_register_req;      /**< Check if time to re-register with super*/
+    size_t              register_lifetime;      /**< Time distance after last_register_req at which to re-register. */
+    time_t              last_p2p;               /**< Last time p2p traffic was received. */
+    time_t              last_sup;               /**< Last time a packet arrived from supernode. */
+    size_t              sup_attempts;           /**< Number of remaining attempts to this supernode. */
+    n2n_cookie_t        last_cookie;            /**< Cookie sent in last REGISTER_SUPER. */
+    uint8_t             sn_ack_count;           /**< Number of REGISTER_SUPER_ACKs received for current cookie (dual-stack sends 2) */
+    uint8_t             sn_ipv4_support;        /**< Supernode IPv4 support capability */
+    uint8_t             sn_ipv6_support;        /**< Supernode IPv6 support capability */
+
+    time_t              start_time;             /**< For calculating uptime */
+
+    n2n_sock_t          my_public_sock;         /**< Our own public IP:port as seen by supernode */
+
+    n2n_sock_t          local_sock;             /**< LAN address for same-NAT direct connect */
+    int                 local_sock_ena;         /**< 1 if local_sock is valid */
+
+    n2n_sock_t          local_socks[3];         /**< Additional local IPs for multi-homed hosts */
+    int                 local_socks_count;      /**< Number of additional local IPs */
+
+    /* UPnP/NAT-PMP */
+    uint16_t            upnp_mapped_port;       /**< External port mapped via UPnP/NAT-PMP, 0 if none */
+
+    /* Track last resolved supernode address for detecting changes */
+    n2n_sock_t          last_resolved_supernode; /**< Last resolved supernode address */
+    time_t              last_resolve_check;      /**< Last time we checked supernode resolution */
+
+    /* Statistics */
+    size_t              tx_p2p;
+    size_t              rx_p2p;
+    size_t              tx_sup;
+    size_t              rx_sup;
+    int                 socks5_port;            /**< SOCKS5 listen port, 0 if disabled */
+    int                 socks5_started;         /**< 1 if SOCKS5 proxy server is started */
+    int                 subnet_scanned;         /**< 1 if local subnet has been scanned by ARP */
+    int                 consecutive_reg_failures;  /**< 连续注册失败的次数 */
+    time_t              next_reg_time;             /**< 下一次允许注册的时间 */
+#ifdef _WIN32
+    volatile int        keep_running;           /**< Set to 0 to stop tunReadThread */
+#endif
+    time_t              keepalive_max_interval; /**< 最大心跳保活检测间隔参数 */
+};
+
+#ifdef _WIN32
+#define PEERS_LOCK(eee)   EnterCriticalSection(&(eee)->peers_lock)
+#define PEERS_UNLOCK(eee) LeaveCriticalSection(&(eee)->peers_lock)
+#else
+#define PEERS_LOCK(eee)   /* no-op on Linux: single-threaded TAP */
+#define PEERS_UNLOCK(eee) /* no-op on Linux: single-threaded TAP */
+#endif
+
+/** Return the IP address of the current supernode in the ring. */
+static const char * supernode_ip( const n2n_edge_t * eee )
+{
+    return (eee->sn_ip_array)[eee->sn_idx];
+}
+
+
+static int supernode2addr(n2n_sock_t * sn, int af, const n2n_sn_name_t addr);
+
+static void send_packet2net(n2n_edge_t * eee,
+                uint8_t *decrypted_msg, size_t len);
+
+static void trim_config_line_end(char *line) {
+    size_t len;
+
+    if (!line) return;
+
+    len = strlen(line);
+    while (len > 0) {
+        char ch = line[len - 1];
+        if (ch != '\n' && ch != '\r' && ch != ' ' && ch != '\t') break;
+        line[--len] = '\0';
+    }
+}
+
+/* ************************************** */
+
+static int readConfFile(const char * filename, char * const linebuffer) {
+    FILE* fd;
+    char* buffer;
+
+    buffer = (char*) malloc(MAX_CONFFILE_LINE_LENGTH);
+    if (!buffer) return -1;
+
+    if (access(filename, R_OK)) {
+        if (errno == ENOENT)
+            traceEvent(TRACE_ERROR, "parameter file %s not found/unable to access", filename);
+        else
+            traceEvent(TRACE_ERROR, "cannot stat file %s, %s",filename, strerror(errno));
+        free(buffer);
+        return -1;
+    }
+
+				fd = fopen(filename, "rb");
+    if (!fd) {
+        traceEvent(TRACE_ERROR, "Unable to open parameter file '%s': %s", filename, strerror(errno));
+        free(buffer);
+        return -1;
+    }
+    while(fgets(buffer, MAX_CONFFILE_LINE_LENGTH,fd)) {
+        char* p;
+
+        p = strchr(buffer, '#');
+        if (p) *p ='\0';
+
+        trim_config_line_end(buffer);
+
+        if (strlen(buffer) == 0) continue;
+
+        p = buffer;
+        while (*p == ' ') ++p;
+        if (p != buffer) {
+            size_t len = strlen(p);
+            if (len < MAX_CONFFILE_LINE_LENGTH) {
+                memmove(buffer, p, len + 1);
+            } else {
+                traceEvent(TRACE_ERROR, "line too long");
+                continue;
+            }
+        }
+
+        size_t buf_len = strlen(buffer);
+
+        if (strchr(buffer, '@')) {
+            traceEvent(TRACE_ERROR, "@file in file nesting is not supported");
+            free(buffer);
+            fclose(fd);
+            return -1;
+        }
+        
+        size_t line_len = strlen(linebuffer);
+        if (line_len + buf_len + 2 <= MAX_CMDLINE_BUFFER_LENGTH) {
+            linebuffer[line_len] = ' ';
+            memcpy(linebuffer + line_len + 1, buffer, buf_len + 1);
+        } else {
+            traceEvent(TRACE_ERROR, "too many arguments");
+            free(buffer);
+            fclose(fd);
+            return -1;
+        }
+    }
+
+    free(buffer);
+    fclose(fd);
+
+    return 0;
+}
+
+static int edge_init_speck( n2n_edge_t * eee, uint8_t *encrypt_pwd, uint64_t encrypt_pwd_len )
+{
+    n2n_cipherspec_t spec;
+    int retval;
+
+    /* Create a cipherspec for single-key Speck operation */
+    spec.t = N2N_TRANSFORM_ID_SPECK;
+    spec.valid_from = 0;
+    spec.valid_until = 0xFFFFFFFF;
+
+    /* Format: "0_hexkey" where 0 is SA ID */
+    snprintf((char*)spec.opaque, sizeof(spec.opaque), "0_");
+
+    /* Try hex first, if fails use ASCII directly */
+    int pstat = n2n_parse_hex(spec.opaque + 2, sizeof(spec.opaque) - 2,
+                             (char*)encrypt_pwd, encrypt_pwd_len);
+
+    if (pstat <= 0) {
+        /* Hex parsing failed, use ASCII directly */
+        size_t max_copy = sizeof(spec.opaque) - 2 - 1; /* leave room for '\0' */
+        size_t copy_len = (encrypt_pwd_len <= max_copy) ? encrypt_pwd_len : max_copy;
+        memcpy(spec.opaque + 2, encrypt_pwd, copy_len);
+        spec.opaque[2 + copy_len] = '\0';
+        pstat = (int)copy_len;
+    }
+
+    /* Add the spec to the Speck transform */
+    retval = (eee->transop[N2N_TRANSOP_SPECK_IDX].addspec)(
+                &(eee->transop[N2N_TRANSOP_SPECK_IDX]), &spec );
+
+    if (retval == 0) {
+        eee->tx_transop_idx = N2N_TRANSOP_SPECK_IDX;
+    }
+
+    return retval;
+}
+
+/* Create the argv vector */
+static char ** buildargv(int * effectiveargc, char * const linebuffer) {
+    const int  INITIAL_MAXARGC = 16;	/* Number of args + NULL in initial argv */
+    int     maxargc;
+    int     argc=0;
+    char ** argv;
+    char *  buffer, * buff;
+
+    if (!linebuffer) {
+        return NULL;
+    }
+
+    *effectiveargc = 0;
+    buffer = (char *)calloc(1, strlen(linebuffer)+2);
+    if (!buffer) return NULL;
+
+    memcpy(buffer, linebuffer, strlen(linebuffer) + 1);
+
+    maxargc = INITIAL_MAXARGC;
+    argv = (char **)malloc(maxargc * sizeof(char*));
+    if (!argv) {
+        traceEvent(TRACE_ERROR, "Unable to allocate memory");
+        free(buffer);
+        return NULL;
+    }
+    buff = buffer;
+    while(buff) {
+        char * p = strchr(buff,' ');
+        if (p) {
+            *p='\0';
+            argv[argc++] = strdup(buff);
+            while(*++p == ' ');
+            buff=p;
+        } else {
+            argv[argc++] = strdup(buff);
+            break;
+        }
+        if (argc >= maxargc) {
+            maxargc *= 2;
+            char** new_argv = (char **)realloc(argv, maxargc * sizeof(char*));
+            if (new_argv == NULL) {
+                traceEvent(TRACE_ERROR, "Unable to re-allocate memory");
+                for (int i = 0; i < argc; i++) free(argv[i]);
+                free(argv);
+                free(buffer);
+                return NULL;
+            }
+            argv = new_argv;
+        }
+    }
+    free(buffer);
+    *effectiveargc = argc;
+    return argv;
+}
+
+/* ************************************** */
+
+
+/** Initialise an edge to defaults.
+ *
+ *  This also initialises the NULL transform operation opstruct.
+ */
+static int edge_init(n2n_edge_t * eee)
+{
+#ifdef _WIN32
+    initWin32();
+#endif
+    memset(eee, 0, sizeof(n2n_edge_t));
+    eee->start_time = n2n_now();
+
+    transop_null_init(    &(eee->transop[N2N_TRANSOP_NULL_IDX]) );
+    transop_twofish_init( &(eee->transop[N2N_TRANSOP_TF_IDX]  ) );
+    transop_aes_init(     &(eee->transop[N2N_TRANSOP_AESCBC_IDX]) );
+    transop_cc20_init(    &(eee->transop[N2N_TRANSOP_CC20_IDX]) );
+    transop_speck_init(   &(eee->transop[N2N_TRANSOP_SPECK_IDX]) );
+
+    eee->tx_transop_idx = N2N_TRANSOP_NULL_IDX; /* No guarantee the others have been setup */
+
+    eee->daemon = 1;
+    eee->re_resolve_supernode_ip = 0;
+    eee->null_transop   = 0;
+    eee->udp_sock       = -1;
+    eee->udp_sock6      = -1;
+    eee->mgmt_sock      = -1;
+    eee->dyn_ip_mode    = 0;
+    eee->allow_routing  = 0;
+    eee->drop_multicast = 1;
+    eee->known_peers    = NULL;
+    eee->pending_peers  = NULL;
+    eee->upnp_mapped_port = 0;
+#ifdef _WIN32
+    InitializeCriticalSection(&eee->peers_lock);
+    eee->keep_running   = 1;
+#endif
+    eee->last_register_req = 0;
+    eee->register_lifetime = 120;
+    eee->last_p2p = 0;
+    eee->keepalive_max_interval = 30;
+    eee->last_sup = 0;
+    eee->sup_attempts = N2N_EDGE_SUP_ATTEMPTS;
+    eee->sn_af = AF_UNSPEC;
+    memset(&eee->my_public_sock, 0, sizeof(n2n_sock_t));
+    memset(&eee->last_resolved_supernode, 0, sizeof(n2n_sock_t));
+    eee->last_resolve_check = 0;
+
+    if(lzo_init() != LZO_E_OK)
+    {
+        traceEvent(TRACE_ERROR, "LZO compression error");
+        return(-1);
+    }
+
+    pearson_hash_init();
+
+    strcpy(eee->supernode_version, "unknown");
+
+    return(0);
+}
+
+/** Called in main() after options are parsed. */
+static int edge_init_twofish( n2n_edge_t * eee, uint8_t *encrypt_pwd, uint64_t encrypt_pwd_len )
+{
+    int retval;
+
+    retval = transop_twofish_setup( &(eee->transop[N2N_TRANSOP_TF_IDX]), 0, encrypt_pwd, encrypt_pwd_len );
+
+    if (retval == 0) {
+        eee->tx_transop_idx = N2N_TRANSOP_TF_IDX;
+    }
+
+    return retval;
+}
+
+#ifdef N2N_HAVE_AES
+static int edge_init_aes( n2n_edge_t * eee, uint8_t *encrypt_pwd, uint64_t encrypt_pwd_len )
+{
+    int retval = edge_init_aes_from_key(&eee->transop[N2N_TRANSOP_AESCBC_IDX],
+                                        encrypt_pwd, (size_t)encrypt_pwd_len);
+    if (retval == 0)
+        eee->tx_transop_idx = N2N_TRANSOP_AESCBC_IDX;
+    return retval;
+}
+#endif
+
+#ifdef N2N_HAVE_CC20
+static int edge_init_cc20( n2n_edge_t * eee, uint8_t *encrypt_pwd, uint64_t encrypt_pwd_len )
+{
+    int retval = edge_init_cc20_from_key(&eee->transop[N2N_TRANSOP_CC20_IDX],
+                                         encrypt_pwd, (size_t)encrypt_pwd_len);
+    if (retval == 0)
+        eee->tx_transop_idx = N2N_TRANSOP_CC20_IDX;
+    return retval;
+}
+#endif
+
+/* ************************************** */
+
+/* Setup encryption based on mode and key */
+static int setup_encryption(n2n_edge_t *eee, int encrypt_mode, const char *encrypt_key) {
+    if (encrypt_mode == 1) {
+        traceEvent(TRACE_NORMAL, "Using no encryption");
+        eee->null_transop = 1;
+        return 0;
+    }
+    
+    if (encrypt_mode == 2) {
+        if (!encrypt_key) {
+            traceEvent(TRACE_WARNING, "No encryption key, data is not encrypted");
+            eee->null_transop = 1;
+            return 0;
+        }
+        traceEvent(TRACE_NORMAL, "Using Twofish encryption");
+        if (edge_init_twofish(eee, (uint8_t*)encrypt_key, strlen(encrypt_key)) < 0) {
+            fprintf(stderr, "Error: twofish setup failed.\n");
+            return -1;
+        }
+        return 0;
+    }
+    
+#ifdef N2N_HAVE_AES
+    if (encrypt_mode == 3) {
+        if (!encrypt_key) {
+            fprintf(stderr, "Error: B3 requires -k <key>\n");
+            exit(1);
+        }
+        traceEvent(TRACE_NORMAL, "Using AES-CBC encryption");
+        if (edge_init_aes(eee, (uint8_t*)encrypt_key, strlen(encrypt_key)) < 0) {
+            fprintf(stderr, "Error: AES setup failed.\n");
+            return -1;
+        }
+        return 0;
+    }
+#endif
+
+#ifdef N2N_HAVE_CC20
+    if (encrypt_mode == 4) {
+        if (!encrypt_key) {
+            fprintf(stderr, "Error: B4 requires -k <key>\n");
+            exit(1);
+        }
+        traceEvent(TRACE_NORMAL, "Using ChaCha20 encryption");
+        if (edge_init_cc20(eee, (uint8_t*)encrypt_key, strlen(encrypt_key)) < 0) {
+            fprintf(stderr, "Error: ChaCha20 setup failed.\n");
+            return -1;
+        }
+        return 0;
+    }
+#endif
+
+    if (encrypt_mode == 5) {
+        if (!encrypt_key) {
+            fprintf(stderr, "Error: B5 requires -k <key>\n");
+            exit(1);
+        }
+        traceEvent(TRACE_NORMAL, "Using Speck encryption");
+        if (edge_init_speck(eee, (uint8_t*)encrypt_key, strlen(encrypt_key)) < 0) {
+            fprintf(stderr, "Error: Speck setup failed.\n");
+            return -1;
+        }
+        return 0;
+    }
+    
+    return 0;
+}
+
+/* ************************************** */
+
+/* Setup UDP sockets for edge */
+static int setup_sockets(n2n_edge_t *eee, int local_port) {
+    eee->udp_sock = open_socket(local_port, 1 /*bind ANY*/);
+    if (eee->udp_sock == -1) {
+        traceEvent(TRACE_ERROR, "Failed to bind main UDP port %u", (signed int)local_port);
+        return -1;
+    }
+
+    eee->udp_sock6 = open_socket6(local_port, 1 /*bind ANY*/);
+    
+    int has_ipv4 = (eee->udp_sock != -1);
+    int has_ipv6 = 0;
+    
+    if (eee->udp_sock6 != -1) {
+        struct ifaddrs *ifap = NULL;
+#ifndef _WIN32
+        if (getifaddrs(&ifap) == 0) {
+            struct ifaddrs *ifa;
+            for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
+                if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET6) continue;
+                struct sockaddr_in6 *s6 = (struct sockaddr_in6*)ifa->ifa_addr;
+                if (!IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr) &&
+                    !IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr)) {
+                    has_ipv6 = 1;
+                    break;
+                }
+            }
+            freeifaddrs(ifap);
+        }
+#else
+        ULONG buflen = 15000;
+        IP_ADAPTER_ADDRESSES *addrs = (IP_ADAPTER_ADDRESSES*)malloc(buflen);
+        if (addrs && GetAdaptersAddresses(AF_INET6, 0, NULL, addrs, &buflen) == NO_ERROR) {
+            IP_ADAPTER_ADDRESSES *a;
+            for (a = addrs; a; a = a->Next) {
+                IP_ADAPTER_UNICAST_ADDRESS *ua;
+                for (ua = a->FirstUnicastAddress; ua; ua = ua->Next) {
+                    struct sockaddr_in6 *s6 = (struct sockaddr_in6*)ua->Address.lpSockaddr;
+                    if (s6->sin6_family == AF_INET6 &&
+                        !IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr) &&
+                        !IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr)) {
+                        has_ipv6 = 1;
+                        break;
+                    }
+                }
+                if (has_ipv6) break;
+            }
+        }
+        if (addrs) free(addrs);
+#endif
+    }
+
+    if (has_ipv4 && has_ipv6)
+        traceEvent(TRACE_NORMAL, "Edge support: IPv4+IPv6 (dual-stack)");
+    else if (has_ipv6)
+        traceEvent(TRACE_NORMAL, "Edge support: IPv6 only");
+    else
+        traceEvent(TRACE_NORMAL, "Edge support: IPv4 only");
+
+    return 0;
+}
+
+/* ************************************** */
+
+/* Setup management socket */
+static int setup_mgmt_socket(n2n_edge_t *eee, int mgmt_port, const char *mgmt_path) {
+#if !defined(_WIN32)
+    if (mgmt_port == 0) {
+        eee->mgmt_sock = open_socket_unix(mgmt_path, 0660);
+        if (eee->mgmt_sock == -1) {
+            traceEvent(TRACE_ERROR, "Failed to bind management socket %s", mgmt_path);
+            return -1;
+        }
+        return 0;
+    }
+#endif
+    
+    eee->mgmt_sock = open_socket(mgmt_port, 0 /* bind LOOPBACK*/);
+    if (eee->mgmt_sock == -1) {
+        if (mgmt_port == N2N_EDGE_MGMT_PORT) {
+            traceEvent(TRACE_WARNING, "Mgmt port %u busy, running without it",
+                       (unsigned int)mgmt_port);
+            eee->mgmt_sock = -1;
+        } else {
+            traceEvent(TRACE_ERROR, "Failed to bind management socket %u", (unsigned int)mgmt_port);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* ************************************** */
+
+/* Setup UPnP port mapping */
+static void setup_upnp(n2n_edge_t *eee, int local_port) {
+#ifdef N2N_NO_UPNP
+    (void)eee;
+    (void)local_port;
+    return;
+#else
+    uint16_t actual_port = 0;
+    
+    if (local_port > 0) {
+        actual_port = (uint16_t)local_port;
+    } else {
+        struct sockaddr_in bound;
+        socklen_t blen = sizeof(bound);
+        if (getsockname(eee->udp_sock, (struct sockaddr*)&bound, &blen) == 0)
+            actual_port = ntohs(bound.sin_port);
+    }
+
+    if (actual_port > 0) {
+        uint16_t mapped = 0;
+        traceEvent(TRACE_INFO, "Upnp: attempting port mapping for UDP port %u", (unsigned)actual_port);
+        if (upnp_map_port(actual_port, actual_port, &mapped) == UPNP_OK) {
+            traceEvent(TRACE_NORMAL, "Upnp: mapped udp port %u", (unsigned)mapped);
+            eee->upnp_mapped_port = mapped;
+        } else {
+            traceEvent(TRACE_INFO, "Upnp: ... mapping failed");
+        }
+    }
+#endif
+}
+
+/* ************************************** */
+
+static int transop_enum_to_index( n2n_transform_t id )
+{
+    switch (id) {
+    case N2N_TRANSFORM_ID_TWOFISH:  return N2N_TRANSOP_TF_IDX;
+    case N2N_TRANSFORM_ID_NULL:     return N2N_TRANSOP_NULL_IDX;
+    case N2N_TRANSFORM_ID_AESCBC:   return N2N_TRANSOP_AESCBC_IDX;
+    case N2N_TRANSFORM_ID_CHACHA20: return N2N_TRANSOP_CC20_IDX;
+    case N2N_TRANSFORM_ID_SPECK:    return N2N_TRANSOP_SPECK_IDX;
+    default:                        return -1;
+    }
+}
+
+static int n2n_tick_transop( n2n_edge_t * eee, time_t now )
+{
+    /* Tick all transops for maintenance only.
+     * tx_transop_idx is set by -B option and must not be overridden here. */
+    (eee->transop[N2N_TRANSOP_NULL_IDX].tick)( &(eee->transop[N2N_TRANSOP_NULL_IDX]), now );
+    (eee->transop[N2N_TRANSOP_TF_IDX].tick)( &(eee->transop[N2N_TRANSOP_TF_IDX]), now );
+    (eee->transop[N2N_TRANSOP_AESCBC_IDX].tick)( &(eee->transop[N2N_TRANSOP_AESCBC_IDX]), now );
+    (eee->transop[N2N_TRANSOP_CC20_IDX].tick)( &(eee->transop[N2N_TRANSOP_CC20_IDX]), now );
+    (eee->transop[N2N_TRANSOP_SPECK_IDX].tick)( &(eee->transop[N2N_TRANSOP_SPECK_IDX]), now );
+    return 0;
+}
+
+/** Deinitialise the edge and deallocate any owned memory. */
+static void edge_deinit(n2n_edge_t * eee)
+{
+    if (eee->udp_sock != -1) closesocket(eee->udp_sock);
+    if (eee->udp_sock6 != -1) closesocket(eee->udp_sock6);
+    if (eee->mgmt_sock != -1) closesocket(eee->mgmt_sock);
+
+#ifndef N2N_NO_UPNP
+    if (eee->upnp_mapped_port != 0) {
+        traceEvent(TRACE_NORMAL, "Removing upnp port mapping for port %u",
+                   (unsigned)eee->upnp_mapped_port);
+        upnp_unmap_port(eee->upnp_mapped_port);
+        eee->upnp_mapped_port = 0;
+    }
+#endif
+
+    clear_peer_list( &(eee->pending_peers) );
+    clear_peer_list( &(eee->known_peers) );
+
+    (eee->transop[N2N_TRANSOP_TF_IDX].deinit)(&eee->transop[N2N_TRANSOP_TF_IDX]);
+    (eee->transop[N2N_TRANSOP_NULL_IDX].deinit)(&eee->transop[N2N_TRANSOP_NULL_IDX]);
+    (eee->transop[N2N_TRANSOP_AESCBC_IDX].deinit)(&eee->transop[N2N_TRANSOP_AESCBC_IDX]);
+    (eee->transop[N2N_TRANSOP_CC20_IDX].deinit)(&eee->transop[N2N_TRANSOP_CC20_IDX]);
+    (eee->transop[N2N_TRANSOP_SPECK_IDX].deinit)(&eee->transop[N2N_TRANSOP_SPECK_IDX]);
+
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
+static void readFromIPSocket( n2n_edge_t * eee, SOCKET fd );
+
+static void readFromMgmtSocket( n2n_edge_t * eee, int * keep_running );
+
+static void help() {
+    print_n2n_version();
+    printf("\n");
+
+    printf("Usage: edge [config_file] <options>\n");
+    printf("or: edge -a <tun IP address> -c <community> -k <encrypt key> -A <mode> -l <supernode host:port>\n");
+    printf("or: edge -c <community> (default: -d n2nx -a 10.64.0.x -l ouno.eu.org:10084; no password, not secure, not recommended)\n");
+    printf("\n");
+
+#if N2N_CAN_NAME_IFACE && !defined(_WIN32)
+    printf("-d <tun device>          | tun device name\n");
+#elif N2N_CAN_NAME_IFACE && defined(_WIN32)
+    printf("-d <tun device>          | tun device name (optional)\n");
+#endif
+    printf("-a <mode:IPv4/prefixlen> | Set interface IPv4 address. For DHCP use '-r -a dhcp:0.0.0.0/0'\n");
+    printf("                         : If not specified, auto-assigns 10.64.0.x from supernode\n");
+    printf("-y <IPv6>/<prefixlen>    | Set interface IPv6 address, only supported if IPv4 set to 'static'\n");
+    printf("-c <community>           | n2n community name the edge belongs to.\n");
+    printf("-A <mode>                | Encryption:");
+    printf(" A1 = disable, A2 = twofish(-k)");
+    #ifdef N2N_HAVE_AES
+    printf(", A3 = AES-CBC(-k)");
+    #endif
+    #ifdef N2N_HAVE_CC20
+    printf(", A4 = ChaCha20(-k)");
+    #endif
+    printf("\n");
+    printf("                         : A5 = Speck(-k). '-A1' can also be used as '-A 1' (default: chacha20)\n");
+    printf("-k <encrypt key>         | Encryption key (ASCII, max 32) - also N2N_KEY=<encrypt key>.\n");
+    printf("-l <supernode host:port> | Supernode address Formats (default: ouno.eu.org:10084):\n");
+    printf("                         : host:port  - Direct address (e.g. ouno.eu.org:10084)\n");
+    printf("                         : host       - Query DNS TXT record for address (e.g. n2n.example.com)\n");
+    printf("-4/-6                    | Resolve supernode DNS name as IPv4 or IPv6 (default: auto)\n");
+    printf("-p <local port>          | Fixed local UDP port.\n");
+    printf("-i <interval>            | Set maximum keepalive interval in seconds (default: 30)\n");
+    printf("-Q <port>                | Query management port (for standalone use). (default: 5664)\n");
+#ifndef _WIN32
+    printf("-u <UID>                 | User ID (numeric) to use when privileges are dropped.\n");
+    printf("-g <GID>                 | Group ID (numeric) to use when privileges are dropped.\n");
+#endif /* ifndef _WIN32 */
+#ifdef N2N_HAVE_DAEMON
+    printf("-f                       | Do not fork and run as a daemon; rather run in foreground.\n");
+#endif /* #ifdef N2N_HAVE_DAEMON */
+#ifndef _WIN32
+    printf("-m <MAC address>         | Fix MAC address for the TAP interface (otherwise it may be random)\n"
+           "                         : eg. -m 01:02:03:04:05:06\n");
+    printf("-M <mtu>                 | Specify n2n MTU of edge interface (default: %d).\n", DEFAULT_MTU);
+#endif
+    printf("-r                       | Enable packet forwarding through n2n community.\n");
+    printf("-R <dest>/<length>,<gw>  | Enable packet forwarding and add a route, IPv4/6 is autodetected\n");
+    printf("-E                       | Accept multicast MAC addresses (default: drop).\n");
+    printf("-v                       | Make more verbose. Repeat as required.\n");
+    printf("-S <port>                | Enable SOCKS5 proxy server. SOCKS5 will bind and listen only on\n"
+           "                         : edge IP 192.168.33.1. Usage: -S :1080 or -S 1080.\n");
+    printf("-t <port|path>           | Management Socket (UDP Port or absolute path). (default: %d)\n", N2N_EDGE_MGMT_PORT);
+    printf("-h                       | Show this help message\n");
+
+    printf("\nEnvironment variables:\n");
+    printf("  N2N_KEY                | Encryption key (ASCII). Not with -K or -k.\n" );
+    printf("\n");
+}
+
+#pragma pack(push, 1)
+struct n2n_arp_hdr {
+    uint8_t  dst_mac[6];     // 广播: FF:FF:FF:FF:FF:FF
+    uint8_t  src_mac[6];     // 我们的 MAC
+    uint16_t eth_type;       // 0x0806 (htons(0x0806))
+    uint16_t hw_type;        // 0x0001 (htons(1))
+    uint16_t proto_type;     // 0x0800 (htons(0x0800))
+    uint8_t  hw_size;        // 6
+    uint8_t  proto_size;     // 4
+    uint16_t opcode;         // 0x0001 (htons(1))
+    uint8_t  sender_mac[6];   // 我们的 MAC
+    uint32_t sender_ip;      // 我们的 IP (网络字节序)
+    uint8_t  target_mac[6];   // 00:00:00:00:00:00
+    uint32_t target_ip;      // 目标 IP (网络字节序)
+};
+#pragma pack(pop)
+
+static void scan_subnet_arp(n2n_edge_t *eee) {
+    if (eee->device.ip_addr == 0 || eee->device.ip_prefixlen == 0) return;
+
+    uint32_t netmask = ip4_prefixlen_to_netmask(eee->device.ip_prefixlen);
+    uint32_t my_ip = eee->device.ip_addr;
+
+    uint32_t my_ip_h = ntohl(my_ip);
+    uint32_t netmask_h = ntohl(netmask);
+
+    uint32_t subnet_start = (my_ip_h & netmask_h) + 1;
+    uint32_t subnet_end = (my_ip_h | ~netmask_h) - 1;
+
+    // 优先保证连接安全：限制扫描范围，避免超大子网触发防火墙拦截或丢包
+    if (subnet_end - subnet_start > 256) {
+        traceEvent(TRACE_WARNING, "P2P scan: subnet too large, skipping active ARP scanning");
+        return;
+    }
+
+    traceEvent(TRACE_NORMAL, "P2P scan: starting active scanning and probing virtual subnet IPs (%u.%u.%u.%u to %u.%u.%u.%u)...",
+               (subnet_start >> 24) & 0xFF, (subnet_start >> 16) & 0xFF, (subnet_start >> 8) & 0xFF, subnet_start & 0xFF,
+               (subnet_end >> 24) & 0xFF, (subnet_end >> 16) & 0xFF, (subnet_end >> 8) & 0xFF, subnet_end & 0xFF);
+
+    struct n2n_arp_hdr arp_req;
+    memset(&arp_req, 0, sizeof(arp_req));
+    memset(arp_req.dst_mac, 0xFF, 6);
+    memcpy(arp_req.src_mac, eee->device.mac_addr, 6);
+    arp_req.eth_type = htons(0x0806);
+    arp_req.hw_type = htons(1);
+    arp_req.proto_type = htons(0x0800);
+    arp_req.hw_size = 6;
+    arp_req.proto_size = 4;
+    arp_req.opcode = htons(1);
+    memcpy(arp_req.sender_mac, eee->device.mac_addr, 6);
+    arp_req.sender_ip = my_ip;
+    memset(arp_req.target_mac, 0, 6);
+
+    for (uint32_t ip_h = subnet_start; ip_h <= subnet_end; ip_h++) {
+        if (ip_h == my_ip_h) continue;
+        arp_req.target_ip = htonl(ip_h);
+        send_packet2net(eee, (unsigned char*)&arp_req, sizeof(arp_req));
+    }
+}
+
+
+/** Send a datagram to a socket defined by a n2n_sock_t */
+static ssize_t sendto_sock( SOCKET fd, const void * buf, size_t len, const n2n_sock_t * dest )
+{
+    struct sockaddr_in6 peer_addr;
+    ssize_t sent;
+    socklen_t addr_len;
+    n2n_sock_str_t sockbuf;
+
+    fill_sockaddr( (struct sockaddr*) &peer_addr, sizeof(peer_addr), dest );
+    addr_len = (dest->family == AF_INET6) ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+
+    sent = sendto( fd, buf, len, 0/*flags*/,
+                   (struct sockaddr*) &peer_addr, addr_len );
+    if ( sent < 0 )
+    {
+#ifdef _WIN32
+        int error = WSAGetLastError();
+        char fallback[256];
+        /* 10014 = WSAEFAULT: IPv6 socket sending to IPv4 address - silent */
+        /* 10047 = WSAEAFNOSUPPORT: IPv4 socket sending to IPv6 address - silent */
+        /* 10035 = WSAEWOULDBLOCK: Non-blocking socket buffer full - debug trace */
+        if ( error == WSAEWOULDBLOCK ) {
+            const char *message = n2n_win32_format_error(error, fallback, sizeof(fallback));
+            traceEvent( TRACE_DEBUG, "sendto failed (%d) to %s: %s", error,
+                        sock_to_cstr(sockbuf, dest), message );
+        } else if ( error != 10014 && error != 10047 ) {
+            const char *message = n2n_win32_format_error(error, fallback, sizeof(fallback));
+            traceEvent( TRACE_ERROR, "sendto failed (%d) to %s: %s", error,
+                        sock_to_cstr(sockbuf, dest), message );
+        }
+#else
+        char * c = strerror(errno);
+        traceEvent( TRACE_DEBUG, "sendto failed (%d) to %s: %s", errno,
+                    sock_to_cstr(sockbuf, dest), c );
+#endif
+    }
+    else
+    {
+        traceEvent( TRACE_DEBUG, "sendto sent=%d to", (signed int) sent );
+    }
+
+    return sent;
+}
+
+/** 可靠发送：对于心跳/注册等关键控制包，在 WOULDBLOCK 时最多重试 max_retry 次。
+ *  每次重试前短暂让出 CPU（1ms），给发送缓冲区一点排空时间。
+ *  普通数据包仍使用 sendto_sock()，不受影响。
+ */
+static ssize_t sendto_sock_reliable( SOCKET fd, const void * buf, size_t len,
+                                     const n2n_sock_t * dest, int max_retry )
+{
+    struct sockaddr_in6 peer_addr;
+    socklen_t addr_len;
+    n2n_sock_str_t sockbuf;
+    int attempt;
+
+    fill_sockaddr( (struct sockaddr*) &peer_addr, sizeof(peer_addr), dest );
+    addr_len = (dest->family == AF_INET6) ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+
+    for (attempt = 0; attempt <= max_retry; attempt++) {
+        ssize_t sent = sendto( fd, buf, len, 0,
+                               (struct sockaddr*) &peer_addr, addr_len );
+        if (sent >= 0) {
+            if (attempt > 0) {
+                traceEvent( TRACE_DEBUG, "sendto_reliable: succeeded after %d retries to %s",
+                            attempt, sock_to_cstr(sockbuf, dest) );
+            }
+            return sent;
+        }
+
+        /* 判断是否 WOULDBLOCK —— 只有这种情况值得重试 */
+        int is_wouldblock = 0;
+#ifdef _WIN32
+        int werr = WSAGetLastError();
+        if (werr == WSAEWOULDBLOCK) is_wouldblock = 1;
+#else
+        if (errno == EWOULDBLOCK || errno == EAGAIN) is_wouldblock = 1;
+#endif
+        if (!is_wouldblock || attempt == max_retry) {
+            /* 非 WOULDBLOCK 错误，或已达重试上限：降级报错并退出 */
+#ifdef _WIN32
+            char fallback[256];
+            int werr2 = WSAGetLastError();
+            const char *msg = n2n_win32_format_error(werr2, fallback, sizeof(fallback));
+            traceEvent( TRACE_WARNING,
+                        "sendto_reliable: failed to %s after %d/%d attempts (%d: %s)",
+                        sock_to_cstr(sockbuf, dest), attempt, max_retry, werr2, msg );
+#else
+            traceEvent( TRACE_WARNING,
+                        "sendto_reliable: failed to %s after %d/%d attempts (%d: %s)",
+                        sock_to_cstr(sockbuf, dest), attempt, max_retry,
+                        errno, strerror(errno) );
+#endif
+            return -1;
+        }
+
+        /* 缓冲区暂满：等待 1ms 再重试，让内核有机会排空发送队列 */
+        traceEvent( TRACE_DEBUG, "sendto_reliable: WOULDBLOCK to %s, retry %d/%d",
+                    sock_to_cstr(sockbuf, dest), attempt + 1, max_retry );
+#ifdef _WIN32
+        Sleep(1);
+#else
+        usleep(1000);
+#endif
+    }
+
+    return -1; /* unreachable, but keeps compiler happy */
+}
+
+/** Select the correct UDP socket based on destination address family */
+static inline SOCKET sock_for_dest( const n2n_edge_t * eee, const n2n_sock_t * dest )
+{
+    if (dest->family == AF_INET6 && eee->udp_sock6 != -1) return eee->udp_sock6;
+    return eee->udp_sock;
+}
+
+
+/** Send a REGISTER packet to another edge.
+ *  If temp_local_sock is provided, use it instead of eee->local_sock in the packet. */
+static void send_register_with_local( n2n_edge_t * eee,
+    const n2n_sock_t * remote_peer,
+    const n2n_sock_t * temp_local_sock)
+{
+    uint8_t pktbuf[N2N_PKT_BUF_SIZE];
+    size_t idx;
+    n2n_common_t cmn;
+    n2n_REGISTER_t reg;
+    n2n_sock_str_t sockbuf;
+
+    memset(&cmn, 0, sizeof(cmn) );
+    memset(&reg, 0, sizeof(reg) );
+    cmn.ttl=N2N_DEFAULT_TTL;
+    cmn.pc = n2n_register;
+    cmn.flags = 0;
+    memcpy( cmn.community, eee->community_name, N2N_COMMUNITY_SIZE );
+
+    strncpy(reg.version, n2n_sw_version, sizeof(reg.version) - 1);
+    strncpy(reg.os_name, n2n_sw_osName, sizeof(reg.os_name) - 1);
+
+    random_bytes(NULL, reg.cookie, N2N_COOKIE_SIZE);
+    idx=0;
+    encode_mac( reg.srcMac, &idx, eee->device.mac_addr );
+
+    /* Use temp_local_sock if provided, otherwise use eee->local_sock */
+    if ( temp_local_sock && temp_local_sock->family != 0 ) {
+        reg.sock = *temp_local_sock;
+        cmn.flags |= N2N_FLAGS_SOCKET;
+    } else if ( eee->local_sock_ena ) {
+        reg.sock = eee->local_sock;
+        cmn.flags |= N2N_FLAGS_SOCKET;
+    }
+
+    idx=0;
+    encode_REGISTER( pktbuf, &idx, &cmn, &reg );
+
+    traceEvent( TRACE_INFO, "send REGISTER %s",
+        sock_to_cstr( sockbuf, remote_peer ) );
+
+    sendto_sock( sock_for_dest(eee, remote_peer), pktbuf, idx, remote_peer );
+}
+
+
+/** Check if two IPv4 sockets are on the same /24 or /16 subnet */
+static int same_subnet(const n2n_sock_t *sock1, const n2n_sock_t *sock2) {
+    if (sock1->family == AF_INET && sock2->family == AF_INET) {
+        uint32_t addr1, addr2;
+        memcpy(&addr1, sock1->addr.v4, IPV4_SIZE);
+        memcpy(&addr2, sock2->addr.v4, IPV4_SIZE);
+        addr1 = ntohl(addr1);
+        addr2 = ntohl(addr2);
+        /* Check /24 subnet */
+        if ((addr1 & 0xFFFFFF00) == (addr2 & 0xFFFFFF00))
+            return 1;
+        /* Check /16 subnet */
+        if ((addr1 & 0xFFFF0000) == (addr2 & 0xFFFF0000))
+            return 1;
+        /* Check /8 subnet (e.g. 10.0.0.0/8 private network) */
+        if ((addr1 & 0xFF000000) == (addr2 & 0xFF000000) && (addr1 & 0xFF000000) == 0x0A000000)
+            return 1;
+    }
+    return 0;
+}
+
+/** Dynamically find best local IP that matches peer's subnet by enumerating all interfaces.
+ *  Returns 1 and fills best_ip if found, 0 if not found. */
+static int find_best_local_ip(n2n_edge_t * eee, const n2n_sock_t * peer_lan_sock, n2n_sock_t * best_ip) {
+    if (!peer_lan_sock || peer_lan_sock->family != AF_INET || !best_ip)
+        return 0;
+    
+    /* Check primary local_sock first */
+    if (eee->local_sock_ena && same_subnet(&eee->local_sock, peer_lan_sock)) {
+        *best_ip = eee->local_sock;
+        return 1;
+    }
+    
+    /* Dynamically enumerate all interfaces to find matching subnet */
+#ifdef _WIN32
+    /* Windows: use GetAdaptersAddresses */
+    ULONG buflen = 15000;
+    IP_ADAPTER_ADDRESSES *pAddresses = (IP_ADAPTER_ADDRESSES*)malloc(buflen);
+    if (pAddresses && GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, pAddresses, &buflen) == NO_ERROR) {
+        IP_ADAPTER_ADDRESSES *pCurrAddresses = pAddresses;
+        while (pCurrAddresses) {
+            IP_ADAPTER_UNICAST_ADDRESS *pUnicast = pCurrAddresses->FirstUnicastAddress;
+            while (pUnicast) {
+                if (pUnicast->Address.lpSockaddr->sa_family == AF_INET) {
+                    struct sockaddr_in *pAddr = (struct sockaddr_in *)pUnicast->Address.lpSockaddr;
+                    uint32_t addr_ip = ntohl(pAddr->sin_addr.s_addr);
+                    int is_private = ((addr_ip >> 24) == 10) ||
+                                     ((addr_ip & 0xFFF00000) == 0xAC100000) ||
+                                     ((addr_ip >> 16) == (192 << 8 | 168));
+                    if (is_private && addr_ip != ntohl(eee->device.ip_addr)) {
+                        /* Skip if same as local_sock (already checked) */
+                        if (eee->local_sock_ena && memcmp(&pAddr->sin_addr.s_addr, eee->local_sock.addr.v4, IPV4_SIZE) == 0) {
+                            pUnicast = pUnicast->Next;
+                            continue;
+                        }
+                        /* Check if this IP matches peer's subnet */
+                        n2n_sock_t candidate;
+                        candidate.family = AF_INET;
+                        memcpy(candidate.addr.v4, &pAddr->sin_addr.s_addr, IPV4_SIZE);
+                        if (same_subnet(&candidate, peer_lan_sock)) {
+                            *best_ip = candidate;
+                            free(pAddresses);
+                            return 1;
+                        }
+                    }
+                }
+                pUnicast = pUnicast->Next;
+            }
+            pCurrAddresses = pCurrAddresses->Next;
+        }
+        free(pAddresses);
+    }
+#else
+    /* Linux/Unix: use getifaddrs */
+    struct ifaddrs *ifaddr, *ifa;
+    if (getifaddrs(&ifaddr) == 0) {
+        for (ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+            struct sockaddr_in *pAddr;
+            uint32_t addr_ip;
+            int is_private;
+            
+            if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET)
+                continue;
+            /* Skip loopback and n2n interface */
+            if (ifa->ifa_flags & IFF_LOOPBACK)
+                continue;
+            if (strncmp(ifa->ifa_name, "n2n", 3) == 0 || strncmp(ifa->ifa_name, "tun", 3) == 0)
+                continue;
+            /* Skip interfaces without broadcast (point-to-point, VPN) */
+            if (!(ifa->ifa_flags & IFF_BROADCAST))
+                continue;
+            
+            pAddr = (struct sockaddr_in *)ifa->ifa_addr;
+            addr_ip = ntohl(pAddr->sin_addr.s_addr);
+            is_private = ((addr_ip >> 24) == 10) ||
+                         ((addr_ip & 0xFFF00000) == 0xAC100000) ||
+                         ((addr_ip >> 16) == (192 << 8 | 168));
+            if (is_private && addr_ip != ntohl(eee->device.ip_addr)) {
+                /* Skip if same as local_sock (already checked) */
+                if (eee->local_sock_ena && memcpy(&pAddr->sin_addr.s_addr, eee->local_sock.addr.v4, IPV4_SIZE) == 0)
+                    continue;
+                /* Check if this IP matches peer's subnet */
+                n2n_sock_t candidate;
+                candidate.family = AF_INET;
+                memcpy(candidate.addr.v4, &pAddr->sin_addr.s_addr, IPV4_SIZE);
+                if (same_subnet(&candidate, peer_lan_sock)) {
+                    *best_ip = candidate;
+                    freeifaddrs(ifaddr);
+                    return 1;
+                }
+            }
+        }
+        freeifaddrs(ifaddr);
+    }
+#endif
+    
+    return 0;  /* No matching IP found */
+}
+
+
+/** Send a REGISTER packet to another edge (using global local_sock). */
+static void send_register( n2n_edge_t * eee,
+    const n2n_sock_t * remote_peer)
+{
+    send_register_with_local(eee, remote_peer, NULL);
+}
+
+
+/** Automatically detect LAN IP address for same-NAT direct connect.
+ *  Uses connect()+getsockname() to find the exit IP towards supernode.
+ *  Only uses the result if it's a private IP address. */
+static void set_localip( n2n_edge_t * eee )
+{
+    n2n_sock_str_t sockbuf;
+    eee->local_sock_ena = 0;
+
+    struct sockaddr_in sa2;
+    socklen_t sa2_len = sizeof(sa2);
+    if (getsockname(eee->udp_sock, (struct sockaddr*)&sa2, &sa2_len) < 0) return;
+    uint16_t local_port = ntohs(sa2.sin_port);
+
+    struct sockaddr_in sa, sa_sn;
+    socklen_t sa_len = sizeof(sa);
+#ifdef _WIN32
+    SOCKET fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd == INVALID_SOCKET) return;
+#else
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return;
+#endif
+    if (eee->supernode.family == AF_INET) {
+        fill_sockaddr((struct sockaddr*)&sa_sn, sizeof(sa_sn), &eee->supernode);
+    } else {
+        memset(&sa_sn, 0, sizeof(sa_sn));
+        sa_sn.sin_family = AF_INET;
+        sa_sn.sin_port = htons(53);
+        sa_sn.sin_addr.s_addr = inet_addr("223.6.6.6");
+    }
+    if (connect(fd, (struct sockaddr*)&sa_sn, sizeof(sa_sn)) == 0 &&
+        getsockname(fd, (struct sockaddr*)&sa, &sa_len) == 0 &&
+        sa.sin_family == AF_INET && sa.sin_addr.s_addr != 0)
+    {
+        uint32_t ip = ntohl(sa.sin_addr.s_addr);
+        int is_private = ((ip >> 24) == 10) ||
+                         ((ip & 0xFFF00000) == 0xAC100000) ||
+                         ((ip >> 16) == (192 << 8 | 168));
+        if (is_private && ip != ntohl(eee->device.ip_addr)) {
+            eee->local_sock.family = AF_INET;
+            eee->local_sock.port   = local_port;
+            memcpy(eee->local_sock.addr.v4, &sa.sin_addr.s_addr, IPV4_SIZE);
+            eee->local_sock_ena = 1;
+        }
+    }
+    closesocket(fd);
+
+    if (eee->local_sock_ena)
+        traceEvent(TRACE_INFO, "Found physical LAN IP (excluding edge virtual IP): %s",
+                   sock_to_cstr(sockbuf, &eee->local_sock));
+    else
+        traceEvent(TRACE_WARNING, "set_localip: no private LAN address found (excluding edge virtual IP)");
+    
+    /* Collect additional local IPs for multi-homed hosts */
+    eee->local_socks_count = 0;
+    
+#ifdef _WIN32
+    /* Windows: use GetAdaptersAddresses */
+    ULONG buflen = 15000;
+    IP_ADAPTER_ADDRESSES *pAddresses = (IP_ADAPTER_ADDRESSES*)malloc(buflen);
+    if (pAddresses && GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, pAddresses, &buflen) == NO_ERROR) {
+        IP_ADAPTER_ADDRESSES *pCurrAddresses = pAddresses;
+        while (pCurrAddresses && eee->local_socks_count < 3) {
+            IP_ADAPTER_UNICAST_ADDRESS *pUnicast = pCurrAddresses->FirstUnicastAddress;
+            while (pUnicast && eee->local_socks_count < 3) {
+                if (pUnicast->Address.lpSockaddr->sa_family == AF_INET) {
+                    struct sockaddr_in *pAddr = (struct sockaddr_in *)pUnicast->Address.lpSockaddr;
+                    uint32_t addr_ip = ntohl(pAddr->sin_addr.s_addr);
+                    int is_private = ((addr_ip >> 24) == 10) ||
+                                     ((addr_ip & 0xFFF00000) == 0xAC100000) ||
+                                     ((addr_ip >> 16) == (192 << 8 | 168));
+                    if (!is_private || addr_ip == ntohl(eee->device.ip_addr)) {
+                        pUnicast = pUnicast->Next;
+                        continue;
+                    }
+                    /* Skip if same as local_sock */
+                    if (eee->local_sock_ena && memcmp(&pAddr->sin_addr.s_addr, eee->local_sock.addr.v4, IPV4_SIZE) == 0) {
+                        pUnicast = pUnicast->Next;
+                        continue;
+                    }
+                    eee->local_socks[eee->local_socks_count].family = AF_INET;
+                    eee->local_socks[eee->local_socks_count].port = local_port;
+                    memcpy(eee->local_socks[eee->local_socks_count].addr.v4, &pAddr->sin_addr.s_addr, IPV4_SIZE);
+                    eee->local_socks_count++;
+                    traceEvent(TRACE_INFO, "Additional local IP: %s",
+                               sock_to_cstr(sockbuf, &eee->local_socks[eee->local_socks_count-1]));
+                }
+                pUnicast = pUnicast->Next;
+            }
+            pCurrAddresses = pCurrAddresses->Next;
+        }
+        free(pAddresses);
+    }
+#else
+    /* Linux/Unix: use getifaddrs */
+    struct ifaddrs *ifaddr, *ifa;
+    if (getifaddrs(&ifaddr) == 0) {
+        for (ifa = ifaddr; ifa != NULL && eee->local_socks_count < 3; ifa = ifa->ifa_next) {
+            struct sockaddr_in *pAddr;
+            uint32_t addr_ip;
+            int is_private;
+            
+            if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET)
+                continue;
+            /* Skip loopback and n2n interface */
+            if (ifa->ifa_flags & IFF_LOOPBACK)
+                continue;
+            if (strncmp(ifa->ifa_name, "n2n", 3) == 0 || strncmp(ifa->ifa_name, "tun", 3) == 0)
+                continue;
+            /* Skip interfaces without broadcast (point-to-point, VPN) */
+            if (!(ifa->ifa_flags & IFF_BROADCAST))
+                continue;
+            
+            pAddr = (struct sockaddr_in *)ifa->ifa_addr;
+            addr_ip = ntohl(pAddr->sin_addr.s_addr);
+            is_private = ((addr_ip >> 24) == 10) ||
+                         ((addr_ip & 0xFFF00000) == 0xAC100000) ||
+                         ((addr_ip >> 16) == (192 << 8 | 168));
+            if (is_private && addr_ip != ntohl(eee->device.ip_addr)) {
+                /* Skip if same as local_sock */
+                if (eee->local_sock_ena && memcmp(&pAddr->sin_addr.s_addr, eee->local_sock.addr.v4, IPV4_SIZE) == 0)
+                    continue;
+                eee->local_socks[eee->local_socks_count].family = AF_INET;
+                eee->local_socks[eee->local_socks_count].port = local_port;
+                memcpy(eee->local_socks[eee->local_socks_count].addr.v4, &pAddr->sin_addr.s_addr, IPV4_SIZE);
+                eee->local_socks_count++;
+                traceEvent(TRACE_INFO, "Additional local IP: %s",
+                           sock_to_cstr(sockbuf, &eee->local_socks[eee->local_socks_count-1]));
+            }
+        }
+        freeifaddrs(ifaddr);
+    }
+#endif
+    if (eee->local_socks_count > 0) {
+        traceEvent(TRACE_INFO, "Found %d additional local IP(s)", eee->local_socks_count);
+        if (!eee->local_sock_ena) {
+            eee->local_sock = eee->local_socks[0];
+            eee->local_sock_ena = 1;
+            traceEvent(TRACE_NORMAL, "Fallback: Using first additional local IP as main: %s",
+                       sock_to_cstr(sockbuf, &eee->local_sock));
+        }
+    }
+}
+
+/** Send a QUERY_PEER packet to supernode asking for target's address. */
+static void send_query_peer( n2n_edge_t * eee, const n2n_mac_t targetMac )
+{
+    uint8_t          pktbuf[N2N_PKT_BUF_SIZE];
+    size_t           idx = 0;
+    n2n_common_t     cmn;
+    n2n_QUERY_PEER_t query;
+
+    memset(&cmn, 0, sizeof(cmn));
+    cmn.ttl = N2N_DEFAULT_TTL;
+    cmn.pc  = n2n_query_peer;
+    cmn.flags = 0;
+    memcpy(cmn.community, eee->community_name, N2N_COMMUNITY_SIZE);
+
+    memcpy(query.srcMac,    eee->device.mac_addr, N2N_MAC_SIZE);
+    memcpy(query.targetMac, targetMac,            N2N_MAC_SIZE);
+
+    encode_QUERY_PEER(pktbuf, &idx, &cmn, &query);
+    sendto_sock(sock_for_dest(eee, &eee->supernode), pktbuf, idx, &(eee->supernode));
+}
+
+/** Send a REGISTER_SUPER packet to the current supernode. */
+static void send_register_super( n2n_edge_t * eee,
+                                const n2n_sock_t * supernode)
+{
+    uint8_t pktbuf[N2N_PKT_BUF_SIZE];
+    size_t idx;
+    n2n_common_t cmn;
+    n2n_REGISTER_SUPER_t reg;
+    n2n_sock_str_t sockbuf;
+
+    /* 每次上报给 supernode 之前，自动重新扫描探测物理/逻辑网卡内网 IP，确保排除 edge 自身 tuntap 虚拟 IP */
+    set_localip(eee);
+
+    memset(&cmn, 0, sizeof(cmn) );
+    memset(&reg, 0, sizeof(reg) );
+    cmn.ttl=N2N_DEFAULT_TTL;
+    cmn.pc = n2n_register_super;
+    cmn.flags = 0;
+    memcpy( cmn.community, eee->community_name, N2N_COMMUNITY_SIZE );
+
+    /* Generate cookie once; both primary and alt address use the same cookie
+     * so both ACKs pass the cookie check and neither triggers a spurious warning. */
+    random_bytes(NULL, eee->last_cookie, N2N_COOKIE_SIZE);
+    eee->sn_ack_count = 0; /* reset duplicate-ACK counter */
+
+    memcpy( reg.cookie, eee->last_cookie, N2N_COOKIE_SIZE );
+    reg.auth.scheme=0; /* No auth yet */
+
+    idx=0;
+    encode_mac( reg.edgeMac, &idx, eee->device.mac_addr );
+
+    /* Fill dev_addr: net_addr=0 means request auto-assign from supernode */
+    reg.dev_addr.net_addr = default_ip_assignment ? 0 : ntohl(eee->device.ip_addr);
+    reg.dev_addr.net_bitlen = eee->device.ip_prefixlen;
+
+    /* Attach LAN address for same-NAT direct connect */
+    if (eee->local_sock_ena) {
+        reg.aflags    |= N2N_AFLAGS_LOCAL_SOCKET;
+        reg.local_sock = eee->local_sock;
+    }
+
+    idx=0;
+    encode_REGISTER_SUPER( pktbuf, &idx, &cmn, &reg );
+
+    traceEvent( TRACE_INFO, "send REGISTER_SUPER to %s",
+        sock_to_cstr( sockbuf, supernode ) );
+
+    /* 注册包是关键控制包，使用可靠发送（最多重试 5 次），防止 SOCKS5 大流量时被 WOULDBLOCK 静默丢弃 */
+    sendto_sock_reliable( sock_for_dest(eee, supernode), pktbuf, idx, supernode, 5 );
+
+    /* Also register via alternate address family so supernode knows both our addresses */
+    if (eee->supernode_alt.family != 0) {
+        SOCKET alt_sock = (eee->supernode_alt.family == AF_INET6) ? eee->udp_sock6 : eee->udp_sock;
+        if (alt_sock != -1) {
+            traceEvent(TRACE_INFO, "send REGISTER_SUPER (alt) to %s",
+                       sock_to_cstr(sockbuf, &eee->supernode_alt));
+            sendto_sock_reliable(alt_sock, pktbuf, idx, &eee->supernode_alt, 5);
+        }
+    }
+}
+
+/** Send a REGISTER_ACK packet to a peer edge. */
+static void send_register_ack( n2n_edge_t * eee,
+                               const n2n_sock_t * remote_peer,
+                               const n2n_REGISTER_t * reg )
+{
+    uint8_t pktbuf[N2N_PKT_BUF_SIZE];
+    size_t idx;
+    n2n_common_t cmn;
+    n2n_REGISTER_ACK_t ack;
+    n2n_sock_str_t sockbuf;
+
+    memset(&cmn, 0, sizeof(cmn) );
+    memset(&ack, 0, sizeof(ack) );
+    cmn.ttl=N2N_DEFAULT_TTL;
+    cmn.pc = n2n_register_ack;
+    cmn.flags = 0;
+    memcpy( cmn.community, eee->community_name, N2N_COMMUNITY_SIZE );
+
+    memcpy( ack.cookie, reg->cookie, N2N_COOKIE_SIZE );
+    memcpy( ack.srcMac, eee->device.mac_addr, N2N_MAC_SIZE );
+    memcpy( ack.dstMac, reg->srcMac, N2N_MAC_SIZE );
+
+    idx=0;
+    encode_REGISTER_ACK( pktbuf, &idx, &cmn, &ack );
+
+    traceEvent( TRACE_INFO, "send REGISTER_ACK %s",
+        sock_to_cstr( sockbuf, remote_peer ) );
+
+
+    sendto_sock( sock_for_dest(eee, remote_peer), pktbuf, idx, remote_peer );
+}
+
+
+/** Send a DEREGISTER packet to supernode and all known peers to notify going offline. */
+static void send_deregister(n2n_edge_t * eee,
+    n2n_sock_t * remote_peer)
+{
+    uint8_t pktbuf[N2N_PKT_BUF_SIZE];
+    size_t idx;
+    n2n_common_t cmn;
+    n2n_DEREGISTER_t reg;
+
+    memset(&cmn, 0, sizeof(cmn));
+    memset(&reg, 0, sizeof(reg));
+    cmn.ttl = N2N_DEFAULT_TTL;
+    cmn.pc  = n2n_deregister;
+    cmn.flags = 0;
+    memcpy(cmn.community, eee->community_name, N2N_COMMUNITY_SIZE);
+    memcpy(reg.srcMac, eee->device.mac_addr, N2N_MAC_SIZE);
+
+    idx = 0;
+    encode_DEREGISTER(pktbuf, &idx, &cmn, &reg);
+    sendto_sock(sock_for_dest(eee, remote_peer), pktbuf, idx, remote_peer);
+}
+
+/** Send a PROBE packet directly to a peer to open NAT mapping */
+static void send_probe( n2n_edge_t * eee, const n2n_sock_t * peer_sock, const n2n_mac_t dstMac )
+{
+    uint8_t pktbuf[N2N_PKT_BUF_SIZE];
+    size_t idx = 0;
+    n2n_common_t cmn;
+    n2n_PROBE_t probe;
+    n2n_sock_str_t sockbuf;
+
+    memset(&cmn, 0, sizeof(cmn));
+    cmn.ttl = N2N_DEFAULT_TTL;
+    cmn.pc = n2n_probe;
+    cmn.flags = 0;
+    memcpy(cmn.community, eee->community_name, N2N_COMMUNITY_SIZE);
+
+    memcpy(probe.srcMac, eee->device.mac_addr, N2N_MAC_SIZE);
+    memcpy(probe.dstMac, dstMac, N2N_MAC_SIZE);
+
+    encode_PROBE(pktbuf, &idx, &cmn, &probe);
+
+    traceEvent(TRACE_INFO, "send PROBE to %s", sock_to_cstr(sockbuf, peer_sock));
+    sendto_sock(sock_for_dest(eee, peer_sock), pktbuf, idx, peer_sock);
+}
+
+/** Send PROBE_ACK directly to peer: tell srcMac what addr we observed from their PROBE */
+static void send_probe_ack( n2n_edge_t * eee,
+                            const n2n_mac_t srcMac,
+                            const n2n_sock_t * observed_addr )
+{
+    uint8_t pktbuf[N2N_PKT_BUF_SIZE];
+    size_t idx = 0;
+    n2n_common_t cmn;
+    n2n_PROBE_ACK_t ack;
+
+    memset(&cmn, 0, sizeof(cmn));
+    cmn.ttl = N2N_DEFAULT_TTL;
+    cmn.pc = n2n_probe_ack;
+    cmn.flags = 0;
+    memcpy(cmn.community, eee->community_name, N2N_COMMUNITY_SIZE);
+
+    memcpy(ack.srcMac, srcMac, N2N_MAC_SIZE);
+    memcpy(ack.dstMac, eee->device.mac_addr, N2N_MAC_SIZE);
+    ack.observed_addr = *observed_addr;
+
+    encode_PROBE_ACK(pktbuf, &idx, &cmn, &ack);
+
+    {
+        MACSTR_TMP(mac_tmp);
+        traceEvent(TRACE_INFO, "send PROBE_ACK direct to %s",
+                   macaddr_str(mac_tmp, srcMac));
+    }
+    sendto_sock(sock_for_dest(eee, observed_addr), pktbuf, idx, observed_addr);
+}
+
+static int is_empty_ip_address( const n2n_sock_t * sock );
+
+/** Start hole-punch for a peer: send PROBE directly, record punch start time */
+static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
+{
+    MACSTR_TMP(mac_tmp);
+
+    if ( peer->punch_failed ) return;           /* already gave up */
+    if ( peer->punch_start_time != 0 ) return;  /* already in progress */
+
+    int we_have_ipv4 = (eee->udp_sock != -1);
+    int we_have_ipv6 = (eee->udp_sock6 != -1);
+    int peer_has_ipv4 = (peer->sock.family == AF_INET);
+    int peer_has_ipv6 = (peer->sock6.family == AF_INET6);
+
+    /* Cross-protocol: no punch if protocols don't match */
+    if (!we_have_ipv4 && !we_have_ipv6) return;
+    if (peer_has_ipv4 && !we_have_ipv4 && !peer_has_ipv6) return;
+    if (peer_has_ipv6 && !we_have_ipv6 && !peer_has_ipv4) return;
+
+    int punched = 0;
+    
+    /* Try IPv4 punch if both sides have IPv4 */
+    if ( peer_has_ipv4 && we_have_ipv4 ) {
+        /* 并发向 WAN 和 LAN IP 发送探测包 */
+        send_probe(eee, &peer->sockets[0], peer->mac_addr);
+        if (peer->num_sockets == 2 && peer->sockets[1].family == AF_INET) {
+            send_probe(eee, &peer->sockets[1], peer->mac_addr);
+        }
+        punched = 1;
+        traceEvent(TRACE_INFO, "IPv4 WAN+LAN parallel hole-punch started for %s",
+                   macaddr_str(mac_tmp, peer->mac_addr));
+    }
+    
+    /* Try IPv6 punch if both sides have IPv6 */
+    if ( peer_has_ipv6 && we_have_ipv6 ) {
+        send_probe(eee, &peer->sock6, peer->mac_addr);
+        punched = 1;
+        traceEvent(TRACE_INFO, "IPv6 hole-punch started for %s",
+                   macaddr_str(mac_tmp, peer->mac_addr));
+    }
+    
+    if (punched) {
+        peer->punch_start_time = n2n_now();
+        peer->last_punch_probe = peer->punch_start_time;
+        peer->last_punch_probe_ms = n2n_now_ms();
+    }
+}
+
+/** Check punch timeouts in pending_peers: give up after PUNCH_TIMEOUT seconds,
+ *  but reset and retry every 5 minutes in case NAT conditions change. */
+static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
+{
+    struct peer_info * scan = eee->pending_peers;
+    struct peer_info * prev = NULL;
+    MACSTR_TMP(mac_tmp);
+    while ( scan ) {
+        /* LAN punch phase: retransmit REGISTER to LAN address */
+        if ( scan->num_sockets == 2 && !scan->lan_punch_done &&
+             scan->lan_punch_start != 0 )
+        {
+            time_t lan_elapsed = now - scan->lan_punch_start;
+            
+            /* Retransmit REGISTER every 1s for first 3s */
+            if ( lan_elapsed < 3 && (now - scan->last_seen) >= 1 )
+            {
+                /* Use temp_local_sock if valid (dynamically selected best IP) */
+                if (scan->temp_local_sock_valid) {
+                    send_register_with_local(eee, &scan->sockets[1], &scan->temp_local_sock);
+                } else {
+                    send_register(eee, &scan->sockets[1]);
+                }
+                scan->last_seen = now;
+            }
+            
+            /* LAN punch timeout: fall back to WAN punch */
+            if ( lan_elapsed >= 3 )
+            {
+                scan->lan_punch_done = 1;
+                traceEvent(TRACE_INFO, "LAN punch timeout for %s - trying WAN",
+                           macaddr_str(mac_tmp, scan->mac_addr));
+                send_register(eee, &scan->sockets[0]);
+                send_register(eee, &(eee->supernode));
+                start_punch(eee, scan);
+            }
+        }
+
+        if ( scan->punch_start_time != 0 &&
+             !scan->punch_failed &&
+             (now - scan->punch_start_time) > PUNCH_TIMEOUT )
+        {
+            scan->punch_failed = 1;
+            scan->punch_reset_time = now;
+            if (!scan->psp_logged) {
+                scan->psp_logged = 1;
+            }
+            if (scan->last_connection_type != 1) {
+                n2n_sock_str_t sockbuf, wan_buf, lan_buf;
+                n2n_sock_t *active_sock = (scan->sock.family == AF_INET) ? &scan->sock : &scan->sock6;
+                char ip_buf[INET_ADDRSTRLEN] = "0.0.0.0";
+                if (scan->assigned_ip != 0) {
+                    struct in_addr a;
+                    a.s_addr = htonl(scan->assigned_ip);
+                    inet_ntop(AF_INET, &a, ip_buf, sizeof(ip_buf));
+                }
+                macstr_t mac_str;
+                const char *wan_str = (scan->sockets[0].family != 0) ? sock_to_cstr(wan_buf, &scan->sockets[0]) :
+                                      ((scan->sock.family != 0) ? sock_to_cstr(wan_buf, &scan->sock) : "N/A");
+                const char *lan_str = (scan->num_sockets >= 2 && scan->sockets[1].family != 0) ? sock_to_cstr(lan_buf, &scan->sockets[1]) : "N/A";
+                traceEvent(TRACE_NORMAL, "PsP (supernode relay) for %s [IP=%s] at %s (WAN=%s, LAN=%s)",
+                           macaddr_str(mac_str, scan->mac_addr), ip_buf, sock_to_cstr(sockbuf, active_sock),
+                           wan_str, lan_str);
+                scan->last_connection_type = 1;
+            }
+        } else if ( scan->punch_start_time != 0 &&
+                    !scan->punch_failed &&
+                    (now - scan->punch_start_time) <= 5 )
+        {
+            /* 5秒内的打洞高频期 */
+            uint64_t now_ms = n2n_now_ms();
+            uint32_t elapsed_s = (uint32_t)(now - scan->punch_start_time);
+            
+            /* 优先保证连接，降低防火墙拦截率：在前 2 秒内，每 300 毫秒发射一次探测包（平衡直连与安全性）；
+             * 在第 2 到第 5 秒，每 1000 毫秒发射一次（降频模式）。 */
+            uint64_t interval_ms = (elapsed_s < 2) ? 300ULL : 1000ULL;
+            
+            if ( (now_ms - scan->last_punch_probe_ms) >= interval_ms )
+            {
+                int sent_probe = 0;
+                
+                /* Try IPv4 if available */
+                if ( scan->sock.family == AF_INET && eee->udp_sock != -1 ) {
+                    send_probe(eee, &scan->sockets[0], scan->mac_addr);
+                    if ( scan->num_sockets == 2 && scan->sockets[1].family == AF_INET ) {
+                        send_probe(eee, &scan->sockets[1], scan->mac_addr);
+                    }
+                    sent_probe = 1;
+                }
+                
+                /* Try IPv6 if available */
+                if ( scan->sock6.family == AF_INET6 && eee->udp_sock6 != -1 ) {
+                    send_probe(eee, &scan->sock6, scan->mac_addr);
+                    sent_probe = 1;
+                }
+                
+                if (sent_probe) {
+                    scan->last_punch_probe_ms = now_ms;
+                }
+            }
+        } else if ( scan->register_retry_count > 0 && !scan->punch_failed )
+        {
+            if ( scan->register_retry_count < 3 &&
+                 (now - scan->last_register_sent) >= 1 )
+            {
+                n2n_sock_t *target_addr = (scan->sock.family == AF_INET) ? &scan->sock : &scan->sock6;
+                if (target_addr->family != 0) {
+                    send_register(eee, target_addr);
+                    send_register(eee, &(eee->supernode));
+                }
+                scan->register_retry_count++;
+                scan->last_register_sent = now;
+                traceEvent(TRACE_INFO, "REGISTER retry %u/3 for %s",
+                           scan->register_retry_count,
+                           macaddr_str(mac_tmp, scan->mac_addr));
+            }
+            else if ( scan->register_retry_count >= 3 &&
+                      (now - scan->last_register_sent) >= 1 )
+            {
+                scan->punch_failed = 1;
+                scan->punch_reset_time = now;
+                scan->register_retry_count = 0;
+                if (!scan->psp_logged) {
+                    scan->psp_logged = 1;
+                }
+                if (scan->last_connection_type != 1) {
+                    traceEvent(TRACE_NORMAL, "REGISTER retries exhausted for %s, PsP",
+                               PEER_ID(mac_tmp, scan));
+                    scan->last_connection_type = 1;
+                }
+            }
+        } else if ( scan->punch_start_time == 0 && !scan->punch_failed &&
+                    scan->last_seen != 0 &&
+                    (now - scan->last_seen) > 1800 )
+        {
+            traceEvent(TRACE_NORMAL, "Removing stuck pending peer %s (no punch possible, idle %lus)",
+                       PEER_ID(mac_tmp, scan),
+                       (unsigned long)(now - scan->last_seen));
+            struct peer_info *tmp = scan;
+            if ( prev ) prev->next = scan->next;
+            else eee->pending_peers = scan->next;
+            scan = scan->next;
+            free(tmp);
+            continue;
+        } else if ( scan->punch_failed )
+        {
+            if ( scan->punch_retry_count >= 3 ) {
+                struct peer_info *next_peer = scan->next;
+                struct peer_info *tmp = scan;
+                if ( prev ) prev->next = scan->next;
+                else eee->pending_peers = scan->next;
+                
+                tmp->next = eee->known_peers;
+                eee->known_peers = tmp;
+                
+                scan = next_peer;
+                continue;
+            }
+            if ( (now - scan->punch_reset_time) > 10 )
+            {
+                scan->punch_retry_count++;
+                if ( scan->punch_retry_count >= 3 ) {
+                    if (scan->last_connection_type != 1) {
+                        traceEvent(TRACE_NORMAL, "Giving up on %s after %u punch retries, relay only",
+                                   PEER_ID(mac_tmp, scan),
+                                   scan->punch_retry_count);
+                        scan->last_connection_type = 1;
+                    }
+                    struct peer_info *next_peer = scan->next;
+                    struct peer_info *tmp = scan;
+                    if ( prev ) prev->next = scan->next;
+                    else eee->pending_peers = scan->next;
+                    
+                    tmp->next = eee->known_peers;
+                    eee->known_peers = tmp;
+                    
+                    scan = next_peer;
+                    continue;
+                }
+                scan->punch_failed = 0;
+                scan->punch_start_time = 0;
+                scan->lan_punch_done = 0;
+                scan->lan_punch_start = 0;
+                scan->register_retry_count = 0;
+                // scan->psp_logged = 0; /* 打洞重试时不清除 PsP 日志标志，防止重复打印 */
+                traceEvent(TRACE_INFO, "Retrying P2P punch for %s (attempt %u/3)",
+                           PEER_ID(mac_tmp, scan),
+                           scan->punch_retry_count);
+                start_punch(eee, scan);
+            }
+        }
+        prev = scan;
+        scan = scan->next;
+    }
+}
+
+#define KEEPALIVE_IDLE_SECONDS   12   /* send probe after this many seconds of silence */
+#define KEEPALIVE_RETRY_INTERVAL  4   /* seconds between retries */
+#define KEEPALIVE_MAX_FAILS       3   /* remove peer after this many consecutive failures */
+#define KEEPALIVE_TOTAL_TIMEOUT   (KEEPALIVE_IDLE_SECONDS + KEEPALIVE_RETRY_INTERVAL * KEEPALIVE_MAX_FAILS)  /* 32s: give up after */
+
+static void update_peer_address(n2n_edge_t * eee,
+                                uint8_t from_supernode,
+                                const n2n_mac_t mac,
+                                const n2n_sock_t * peer,
+                                time_t when);
+
+/** Send keepalive PROBEs to known_peers that have been silent too long,
+ *  and remove peers that have failed KEEPALIVE_MAX_FAILS times. */
+static void check_keepalive( n2n_edge_t * eee, time_t now )
+{
+    struct peer_info *scan = eee->known_peers;
+    struct peer_info *prev = NULL;
+    MACSTR_TMP(mac_tmp);
+
+    while ( scan ) {
+        struct peer_info *next = scan->next;
+        time_t idle = now - scan->last_seen;
+
+        /* Determine which address to use for keepalive (prefer IPv4 if available) */
+        /* Note: each peer only has ONE active address (either IPv4 or IPv6) */
+        n2n_sock_t *keepalive_addr = NULL;
+        if ( scan->sock.family == AF_INET && eee->udp_sock != -1 ) {
+            keepalive_addr = &scan->sock;
+        } else if ( scan->sock6.family == AF_INET6 && eee->udp_sock6 != -1 ) {
+            keepalive_addr = &scan->sock6;
+        }
+        
+        if ( !keepalive_addr ) {
+            /* No valid address for keepalive */
+            prev = scan;
+            scan = next;
+            continue;
+        }
+
+        /* 初始化自适应保活间隔 */
+        if ( scan->keepalive_interval < KEEPALIVE_IDLE_SECONDS ) {
+            scan->keepalive_interval = KEEPALIVE_IDLE_SECONDS;
+        }
+
+        /* 对于中继节点，为了维持 NAT 映射的绝对稳定性，限制其保活间隔最高为 10 秒 */
+        time_t max_interval = (scan->last_connection_type == 1) ? 10 : eee->keepalive_max_interval;
+        if ( scan->keepalive_interval > max_interval ) {
+            scan->keepalive_interval = max_interval;
+        }
+
+        if ( scan->last_probe_sent == 0 ) {
+            /* No probe sent yet: send one if idle too long */
+            if ( idle >= scan->keepalive_interval ) {
+                if ( scan->last_connection_type == 1 ) {
+                    /* PSP中继模式：通过中继发送单播 Gratuitous ARP 进行保活，防止 NAT 映射老化 */
+                    uint8_t arp[42];
+                    memset(arp, 0, sizeof(arp));
+                    memcpy(arp,   scan->mac_addr, 6);              /* dst: peer's MAC */
+                    memcpy(arp+6, eee->device.mac_addr, 6);        /* src: our MAC */
+                    arp[12] = 0x08; arp[13] = 0x06;               /* EtherType: ARP */
+                    arp[14] = 0x00; arp[15] = 0x01;               /* HW type: Ethernet */
+                    arp[16] = 0x08; arp[17] = 0x00;               /* Protocol: IPv4 */
+                    arp[18] = 6;    arp[19] = 4;                  /* HW size, Proto size */
+                    arp[20] = 0x00; arp[21] = 0x02;               /* Opcode: Reply (gratuitous) */
+                    memcpy(arp+22, eee->device.mac_addr, 6);       /* sender MAC: ours */
+                    memcpy(arp+28, &eee->device.ip_addr, 4);       /* sender IP: ours */
+                    memcpy(arp+32, scan->mac_addr, 6);             /* target MAC: peer */
+                    memcpy(arp+38, &eee->device.ip_addr, 4);       /* target IP: ours (gratuitous) */
+                    
+                    send_packet2net(eee, arp, sizeof(arp));
+                    scan->last_probe_sent = now;
+                    traceEvent(TRACE_INFO, "Keepalive: Sent PSP relay GARP probe to %s (idle %lds)",
+                               macaddr_str(mac_tmp, scan->mac_addr), (long)idle);
+                } else {
+                    /* P2P直连模式：发送 PROBE 包 */
+                    n2n_common_t cmn;
+                    n2n_PROBE_t probe;
+                    uint8_t pktbuf[N2N_PKT_BUF_SIZE];
+                    size_t idx = 0;
+
+                    memset(&cmn, 0, sizeof(cmn));
+                    cmn.ttl = N2N_DEFAULT_TTL;
+                    cmn.pc  = n2n_probe;
+                    cmn.flags = 0;
+                    memcpy(cmn.community, eee->community_name, N2N_COMMUNITY_SIZE);
+                    memcpy(probe.srcMac, eee->device.mac_addr, N2N_MAC_SIZE);
+                    memcpy(probe.dstMac, scan->mac_addr, N2N_MAC_SIZE);
+
+                    encode_PROBE(pktbuf, &idx, &cmn, &probe);
+                    /* PROBE 包是保活关键包，使用可靠发送（最多重试 3 次） */
+                    sendto_sock_reliable(sock_for_dest(eee, keepalive_addr), pktbuf, idx, keepalive_addr, 3);
+
+                    scan->last_probe_sent = now;
+                    traceEvent(TRACE_INFO, "Keepalive PROBE sent to %s (idle %lds, interval %lds)",
+                               macaddr_str(mac_tmp, scan->mac_addr), (long)idle, (long)scan->keepalive_interval);
+                }
+            }
+        } else {
+            /* Probe already sent: check if reply came back */
+            if ( scan->last_seen >= scan->last_probe_sent ) {
+                /* Got a reply: reset */
+                scan->last_probe_sent = 0;
+                scan->keepalive_fails = 0;
+            } else if ( (now - scan->last_probe_sent) >= KEEPALIVE_RETRY_INTERVAL ) {
+                /* No reply within timeout */
+                scan->keepalive_fails++;
+                scan->last_probe_sent = 0;
+
+                /* 超时代表丢包或NAT映射老化，重置心跳探测周期至默认 12 秒 */
+                scan->keepalive_interval = KEEPALIVE_IDLE_SECONDS;
+                scan->keepalive_success_count = 0;
+
+                traceEvent(TRACE_NORMAL, "Keepalive PROBE no reply from %s (fail %u/%u)",
+                           PEER_ID(mac_tmp, scan),
+                           scan->keepalive_fails, KEEPALIVE_MAX_FAILS);
+
+                if ( scan->keepalive_fails >= KEEPALIVE_MAX_FAILS ) {
+                    traceEvent(TRACE_NORMAL, "Keepalive: peer %s unreachable, moving to pending for re-punch",
+                               PEER_ID(mac_tmp, scan));
+                    /* Remove from known_peers */
+                    if ( prev ) prev->next = next;
+                    else eee->known_peers = next;
+                    /* Move to pending_peers and re-punch */
+                    scan->next             = eee->pending_peers;
+                    eee->pending_peers     = scan;
+                    scan->punch_start_time = 0;
+                    scan->punch_failed     = 0;
+                    scan->punch_retry_count = 0;
+                    scan->punch_reset_time = 0;
+                    scan->keepalive_fails  = 0;
+                    scan->last_probe_sent  = 0;
+                    scan->lan_punch_start  = 0;
+                    scan->lan_punch_done   = 0;
+                    scan->direct_seen         = 0;
+                    scan->p2p_logged       = 0;
+                    scan->psp_logged       = 0;
+                    scan->last_connection_type = 0;
+                    send_query_peer(eee, scan->mac_addr);
+                    start_punch(eee, scan);
+                    scan = next;
+                    continue;
+                }
+            }
+        }
+
+        prev = scan;
+        scan = next;
+    }
+}
+
+/** Forward declarations for P2P registration functions. */
+struct peer_info * try_send_register( n2n_edge_t * eee,
+                        uint8_t from_supernode,
+                        const n2n_mac_t mac,
+                        const n2n_sock_t * peer );
+struct peer_info * try_send_register_lan( n2n_edge_t * eee,
+                        uint8_t from_supernode,
+                        const n2n_mac_t mac,
+                        const n2n_sock_t * peer,
+                        const n2n_sock_t * local_sock );
+void set_peer_operational( n2n_edge_t * eee,
+                           const n2n_mac_t mac,
+                           const n2n_sock_t * peer );
+
+
+
+/** Start the registration process.
+ *
+ *  If the peer is already in pending_peers, ignore the request.
+ *  If not in pending_peers, add it and send a REGISTER.
+ *
+ *  If hdr is for a direct peer-to-peer packet, try to register back to sender
+ *  even if the MAC is in pending_peers. This is because an incident direct
+ *  packet indicates that peer-to-peer exchange should work so more aggressive
+ *  registration can be permitted (once per incoming packet) as this should only
+ *  last for a small number of packets..
+ *
+ *  Called from the main loop when Rx a packet for our device mac.
+ */
+struct peer_info * try_send_register( n2n_edge_t * eee,
+                        uint8_t from_supernode,
+                        const n2n_mac_t mac,
+                        const n2n_sock_t * peer )
+{
+    struct peer_info * scan = find_peer_by_mac( eee->pending_peers, mac );
+
+    if ( NULL == scan ) {
+        macstr_t mac_buf;
+        n2n_sock_str_t sockbuf;
+
+        scan = (struct peer_info*) calloc( 1, sizeof( struct peer_info ) );
+        if (!scan) return NULL;
+
+        memcpy(scan->mac_addr, mac, N2N_MAC_SIZE);
+        
+        /* Store address in correct slot based on family - don't clear the other */
+        if (peer->family == AF_INET6) {
+            scan->sock6 = *peer;
+        } else {
+            scan->sock = *peer;
+        }
+        
+        scan->last_seen = n2n_now();
+        scan->punch_start_time = 0;
+        scan->punch_failed = 0;
+        scan->register_retry_count = 0;
+
+        peer_list_add( &(eee->pending_peers), scan );
+        scan->last_query_sent = n2n_now();
+        send_query_peer(eee, mac); /* 新建节点时，主动向 Supernode 查询其详情（包含协议版本和操作系统系统） */
+
+        traceEvent(TRACE_DEBUG, "[P2P Punch] Found new peer physical node: MAC=%s, WAN=%s",
+                   macaddr_str(mac_buf, mac), sock_to_cstr(sockbuf, peer));
+
+        /* Send REGISTER directly to peer (punch hole) and also via supernode */
+        if ( from_supernode ) {
+            send_register(eee, peer);
+            send_register(eee, &(eee->supernode) );
+        } else {
+            send_register(eee, peer);
+        }
+
+        /* Start parallel hole-punch if different public IP */
+        start_punch(eee, scan);
+
+    } else {
+        /* Already pending: update address based on family - preserve other family */
+        n2n_sock_t *target_sock = (peer->family == AF_INET6) ? &scan->sock6 : &scan->sock;
+        
+        scan->last_seen = n2n_now(); /* 通过中转流量维持 pending peer 活跃，防止被垃圾回收 */
+
+        if ( sock_equal(target_sock, peer) != 0 ) {
+            *target_sock = *peer;
+            if (scan->num_sockets < 1) {
+                scan->num_sockets = 1;
+            }
+            scan->sockets[0] = *peer;
+            scan->punch_start_time = 0;
+            scan->punch_failed = 0;
+            scan->register_retry_count = 0;
+            scan->punch_retry_count = 0;
+            scan->punch_reset_time = 0;
+            scan->lan_punch_start = 0;
+            scan->lan_punch_done = 0;
+            scan->psp_logged = 0;
+            scan->p2p_logged = 0;
+            send_register(eee, peer);
+            send_register(eee, &(eee->supernode));
+            start_punch(eee, scan);
+        } else if ( scan->punch_start_time == 0 && !scan->punch_failed ) {
+            scan->psp_logged = 0;
+            scan->p2p_logged = 0;
+            start_punch(eee, scan);
+        }
+    }
+    return scan;
+}
+
+/** Like try_send_register but tries LAN address first; WAN punch deferred
+ *  until LAN times out (handled in check_punch_timeouts). */
+struct peer_info * try_send_register_lan( n2n_edge_t * eee,
+                        uint8_t from_supernode,
+                        const n2n_mac_t mac,
+                        const n2n_sock_t * peer,
+                        const n2n_sock_t * local_sock )
+{
+    struct peer_info * scan = find_peer_by_mac( eee->pending_peers, mac );
+    n2n_sock_t found_ip;
+    n2n_sock_t best_local_sock;
+    n2n_sock_str_t sockbuf;
+    int found = 0;
+    
+    /* Dynamically find best local IP that matches peer's subnet */
+    if (find_best_local_ip(eee, local_sock, &found_ip)) {
+        /* Found a better IP, prepare it with correct port */
+        best_local_sock.family = found_ip.family;
+        memcpy(best_local_sock.addr.v4, found_ip.addr.v4, IPV4_SIZE);
+        best_local_sock.port = eee->local_sock.port;  /* Use our own port */
+        found = 1;
+        traceEvent(TRACE_INFO, "Found better local IP %s for peer's subnet",
+                   sock_to_cstr(sockbuf, &best_local_sock));
+    }
+
+    if ( NULL == scan ) {
+        scan = (struct peer_info*) calloc( 1, sizeof( struct peer_info ) );
+        if (!scan) return NULL;
+
+        memcpy(scan->mac_addr, mac, N2N_MAC_SIZE);
+        /* Store address in correct slot based on family */
+        if (peer->family == AF_INET6) {
+            scan->sock6 = *peer;
+        } else {
+            scan->sock = *peer;
+        }
+        scan->num_sockets  = 2;
+        scan->sockets[0]   = *peer;
+        scan->sockets[1]   = *local_sock;
+        scan->last_seen    = n2n_now();
+        scan->lan_punch_start = n2n_now();
+        scan->lan_punch_done  = 1; /* 并发打洞：直接置 1 允许并行公网打洞 */
+        
+        /* Save temp_local_sock for LAN punch retransmissions */
+        if (found) {
+            scan->temp_local_sock = best_local_sock;
+            scan->temp_local_sock_valid = 1;
+        } else {
+            scan->temp_local_sock_valid = 0;
+        }
+
+        peer_list_add( &(eee->pending_peers), scan );
+        scan->last_query_sent = n2n_now();
+        send_query_peer(eee, mac); /* 新建节点时，主动向 Supernode 查询其详情（包含协议版本和操作系统系统） */
+    } else {
+        /* Update address in correct slot based on family */
+        if (peer->family == AF_INET6) {
+            scan->sock6 = *peer;
+        } else {
+            scan->sock = *peer;
+        }
+        scan->num_sockets = 2;
+        scan->sockets[0]  = *peer;
+        scan->sockets[1]  = *local_sock;
+        scan->lan_punch_start = n2n_now();
+        scan->lan_punch_done  = 1; /* 并发打洞：直接置 1 允许并行公网打洞 */
+        scan->punch_start_time = 0;
+        scan->punch_failed = 0;
+        scan->register_retry_count = 0;
+        scan->psp_logged = 0;
+        scan->p2p_logged = 0;
+        scan->last_seen = n2n_now(); /* 通过中转流量维持 pending peer 活跃，防止被垃圾回收 */
+        
+        /* Save temp_local_sock for LAN punch retransmissions */
+        if (found) {
+            scan->temp_local_sock = best_local_sock;
+            scan->temp_local_sock_valid = 1;
+        } else {
+            scan->temp_local_sock_valid = 0;
+        }
+    }
+
+    /* Send REGISTER to peer's LAN address, using best local IP if found */
+    if (found) {
+        send_register_with_local(eee, local_sock, &best_local_sock);
+    } else {
+        send_register(eee, local_sock);
+    }
+    
+    /* 并发打洞：不再串行等待 3 秒，直接开始向 WAN 和 supernode 发送注册并触发打洞 */
+    send_register(eee, &scan->sockets[0]);
+    send_register(eee, &(eee->supernode));
+    start_punch(eee, scan);
+
+    {
+        MACSTR_TMP(mac_tmp);
+        traceEvent(TRACE_INFO, "LAN punch started for %s", macaddr_str(mac_tmp, mac));
+    }
+    return scan;
+}
+
+/* Move the peer from the pending_peers list to the known_peers lists.
+ *
+ * peer must be a pointer to an element of the pending_peers list.
+ *
+ * Called by main loop when Rx a REGISTER_ACK.
+ */
+void set_peer_operational( n2n_edge_t * eee,
+                        const n2n_mac_t mac,
+                        const n2n_sock_t * peer )
+{
+    struct peer_info * prev = NULL;
+    struct peer_info * scan;
+    macstr_t mac_buf;
+    n2n_sock_str_t sockbuf;
+
+    traceEvent( TRACE_INFO, "set_peer_operational: %s -> %s",
+                macaddr_str( mac_buf, mac),
+                sock_to_cstr( sockbuf, peer ) );
+
+    scan=eee->pending_peers;
+
+    while ( NULL != scan ) {
+        if ( 0 == memcmp( scan->mac_addr, mac, N2N_MAC_SIZE ) ) {
+            break; /* found. */
+        }
+
+        prev = scan;
+        scan = scan->next;
+    }
+
+    if ( scan ) {
+        /* Remove scan from pending_peers. */
+        if ( prev ) {
+            prev->next = scan->next;
+        } else {
+            eee->pending_peers = scan->next;
+        }
+
+        /* Add scan to known_peers. */
+        scan->next = eee->known_peers;
+        eee->known_peers = scan;
+
+        /* Store address: each peer uses ONLY ONE protocol stack (first successful wins) */
+        if (peer->family == AF_INET6) {
+            scan->sock6 = *peer;
+            memset(&scan->sock, 0, sizeof(n2n_sock_t));  /* Clear IPv4 completely */
+        } else {
+            scan->sock = *peer;
+            memset(&scan->sock6, 0, sizeof(n2n_sock_t));  /* Clear IPv6 completely */
+        }
+        scan->last_seen = n2n_now();
+        scan->direct_seen = n2n_now();
+        scan->punch_start_time = 0;
+        scan->punch_failed = 0;
+        scan->register_retry_count = 0;
+        scan->psp_logged = 0;
+
+        if (!scan->p2p_logged) {
+            scan->p2p_logged = 1;
+        }
+
+        if (scan->last_connection_type != 2 || sock_equal(&scan->last_conn_sock, peer) != 0) {
+            char mac_buf[18];
+            n2n_sock_str_t sockbuf, wan_buf, lan_buf;
+            char ip_buf[INET_ADDRSTRLEN] = "0.0.0.0";
+            if (scan->assigned_ip != 0) {
+                struct in_addr a;
+                a.s_addr = htonl(scan->assigned_ip);
+                inet_ntop(AF_INET, &a, ip_buf, sizeof(ip_buf));
+            }
+            const char *wan_str = (scan->sockets[0].family != 0) ? sock_to_cstr(wan_buf, &scan->sockets[0]) :
+                                  ((scan->sock.family != 0) ? sock_to_cstr(wan_buf, &scan->sock) : "N/A");
+            const char *lan_str = (scan->num_sockets >= 2 && scan->sockets[1].family != 0) ? sock_to_cstr(lan_buf, &scan->sockets[1]) : "N/A";
+            traceEvent( TRACE_NORMAL, "P2P direct with %s [IP=%s] at %s (WAN=%s, LAN=%s)",
+                        macaddr_str( mac_buf, scan->mac_addr ), ip_buf, sock_to_cstr( sockbuf, peer ),
+                        wan_str, lan_str );
+            scan->last_connection_type = 2;
+            scan->last_conn_sock = *peer;
+        }
+
+        /* Send REGISTER back to confirm our new address to the peer */
+        send_register( eee, peer );
+
+        /* Send unicast gratuitous ARP Reply to the newly established peer so it
+         * updates its ARP table with our MAC immediately (no waiting for ARP request). */
+        {
+            uint8_t arp[42];
+            memset(arp, 0, sizeof(arp));
+            memcpy(arp,   scan->mac_addr, 6);              /* dst: peer's MAC */
+            memcpy(arp+6, eee->device.mac_addr, 6);        /* src: our MAC */
+            arp[12] = 0x08; arp[13] = 0x06;               /* EtherType: ARP */
+            arp[14] = 0x00; arp[15] = 0x01;               /* HW type: Ethernet */
+            arp[16] = 0x08; arp[17] = 0x00;               /* Protocol: IPv4 */
+            arp[18] = 6;    arp[19] = 4;                  /* HW size, Proto size */
+            arp[20] = 0x00; arp[21] = 0x02;               /* Opcode: Reply (gratuitous) */
+            memcpy(arp+22, eee->device.mac_addr, 6);       /* sender MAC: ours */
+            memcpy(arp+28, &eee->device.ip_addr, 4);       /* sender IP: ours */
+            memcpy(arp+32, scan->mac_addr, 6);             /* target MAC: peer */
+            memcpy(arp+38, &eee->device.ip_addr, 4);       /* target IP: ours (gratuitous) */
+            send_packet2net(eee, arp, sizeof(arp));
+        }
+
+        traceEvent( TRACE_INFO, "Pending peers list size=%u",
+                    (unsigned int)peer_list_size( eee->pending_peers ) );
+
+        traceEvent( TRACE_INFO, "Operational peers list size=%u",
+                    (unsigned int)peer_list_size( eee->known_peers ) );
+
+    } else {
+        /* Peer not in pending_peers - check if already in known_peers (late REGISTER_ACK) */
+        scan = find_peer_by_mac(eee->known_peers, mac);
+        if (scan) {
+            /* Peer already operational. Check if we should upgrade to IPv4 (more reliable) */
+            int current_is_ipv6 = (scan->sock6.family == AF_INET6 && scan->sock.family == 0);
+            int new_is_ipv4 = (peer->family == AF_INET);
+            
+            if (current_is_ipv6 && new_is_ipv4) {
+                /* Upgrade from IPv6 to IPv4 (better NAT traversal) */
+                scan->sock = *peer;
+                memset(&scan->sock6, 0, sizeof(n2n_sock_t));  /* Clear IPv6 completely */
+                scan->last_seen = n2n_now();
+                
+                char ip_buf[INET_ADDRSTRLEN] = "0.0.0.0";
+                if (scan->assigned_ip != 0) {
+                    struct in_addr a;
+                    a.s_addr = htonl(scan->assigned_ip);
+                    inet_ntop(AF_INET, &a, ip_buf, sizeof(ip_buf));
+                }
+                traceEvent( TRACE_NORMAL, "P2P upgraded to IPv4 for %s [IP=%s] at %s (was IPv6)",
+                            macaddr_str( mac_buf, scan->mac_addr ), ip_buf,
+                            sock_to_cstr( sockbuf, peer ) );
+                
+                /* Send REGISTER to confirm new address */
+                send_register( eee, peer );
+            } else {
+                /* Already operational with same or better protocol - ignore duplicate REGISTER_ACK */
+                traceEvent( TRACE_DEBUG, "Ignoring duplicate REGISTER_ACK for %s (already operational via %s)",
+                            macaddr_str(mac_buf, mac),
+                            (scan->sock.family == AF_INET) ? "IPv4" : "IPv6" );
+            }
+        } else {
+            traceEvent( TRACE_DEBUG, "Failed to find sender in pending_peers or known_peers." );
+        }
+    }
+}
+
+n2n_mac_t broadcast_mac = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+
+static int is_empty_ip_address( const n2n_sock_t * sock )
+{
+    const uint8_t * ptr=NULL;
+    size_t len=0;
+    size_t i;
+
+    if ( AF_INET6 == sock->family )
+    {
+        ptr = sock->addr.v6;
+        len = 16;
+    }
+    else
+    {
+        ptr = sock->addr.v4;
+        len = 4;
+    }
+
+    for (i=0; i<len; ++i)
+    {
+        if ( 0 != ptr[i] )
+        {
+            /* found a non-zero byte in address */
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+/** Keep the known_peers list straight.
+ *
+ *  Ignore broadcast L2 packets, and packets with invalid public_ip.
+ *  If the dst_mac is in known_peers make sure the entry is correct:
+ *  - if the public_ip socket has changed, erase the entry
+ *  - if the same, update its last_seen = when
+ */
+static void update_peer_address(n2n_edge_t * eee,
+                                uint8_t from_supernode,
+                                const n2n_mac_t mac,
+                                const n2n_sock_t * peer,
+                                time_t when)
+{
+    struct peer_info *scan = eee->known_peers;
+    struct peer_info *prev = NULL; /* use to remove bad registrations. */
+    n2n_sock_str_t sockbuf1;
+    n2n_sock_str_t sockbuf2; /* don't clobber sockbuf1 if writing two addresses to trace */
+    macstr_t mac_buf;
+
+    if (is_empty_ip_address(peer)) return;  /* Not to be registered. */
+    if (0 == memcmp(mac, broadcast_mac, N2N_MAC_SIZE)) return;  /* Not to be registered. */
+
+
+    while(scan != NULL)
+    {
+        if(memcmp(mac, scan->mac_addr, N2N_MAC_SIZE) == 0) break;
+        prev = scan;
+        scan = scan->next;
+    }
+
+    if (NULL == scan) return;  /* Not in known_peers. */
+
+    if (scan->version[0] == '\0') {
+        strncpy(scan->version, "unknown", sizeof(scan->version) - 1);
+    }
+    if (scan->os_name[0] == '\0') {
+        strncpy(scan->os_name, "unknown", sizeof(scan->os_name) - 1);
+    }
+
+    /* Determine which address this peer is using (only ONE active) */
+    n2n_sock_t *active_sock = NULL;
+    int active_is_ipv4 = 0;
+    
+    if (scan->sock.family == AF_INET) {
+        active_sock = &scan->sock;
+        active_is_ipv4 = 1;
+    } else if (scan->sock6.family == AF_INET6) {
+        active_sock = &scan->sock6;
+        active_is_ipv4 = 0;
+    }
+    
+    if (!active_sock) {
+        /* No active address - shouldn't happen for known_peers */
+        traceEvent(TRACE_WARNING, "update_peer_address: peer %s has no active address",
+                   macaddr_str(mac_buf, mac));
+        return;
+    }
+    
+    /* Only update if incoming packet matches the active protocol family */
+    int incoming_is_ipv4 = (peer->family == AF_INET);
+    
+    if (active_is_ipv4 != incoming_is_ipv4) {
+        /* Incoming packet uses different protocol than established connection.
+         * This can happen if:
+         * 1. Packet relayed via supernode (different path)
+         * 2. Peer's address changed
+         * Ignore it to maintain single-channel policy. */
+        traceEvent(TRACE_DEBUG, "Ignoring %s packet from %s (peer uses %s)",
+                   incoming_is_ipv4 ? "IPv4" : "IPv6",
+                   macaddr_str(mac_buf, mac),
+                   active_is_ipv4 ? "IPv4" : "IPv6");
+        scan->last_seen = when;  /* Still update last_seen */
+        return;
+    }
+    
+    /* Same protocol family: update address if changed */
+    if ( 0 != sock_equal( active_sock, peer))
+    {
+        if ( 0 == from_supernode )
+        {
+            /* Peer address changed but P2P is established: update in-place, no re-punch. */
+            traceEvent( TRACE_INFO, "Peer addr updated %s: %s -> %s",
+                        macaddr_str( mac_buf, scan->mac_addr ),
+                        sock_to_cstr(sockbuf1, active_sock),
+                        sock_to_cstr(sockbuf2, peer) );
+            *active_sock = *peer;
+        }
+        else
+        {
+            /* Don't worry about what the supernode reports, it could be seeing a different socket. */
+        }
+    }
+    else
+    {
+        /* Found and unchanged. */
+        *active_sock = *peer;
+    }
+    scan->last_seen = when;
+}
+
+/** @brief Check to see if we should re-register with the supernode.
+ *
+ *  This is frequently called by the main loop.
+ */
+static void update_supernode_reg( n2n_edge_t * eee, time_t nowTime )
+{
+    PEERS_LOCK(eee);
+    if ( nowTime < eee->next_reg_time )
+    {
+        PEERS_UNLOCK(eee);
+        return; /* 在指数退避时间内，暂不发起注册 */
+    }
+
+    if ( nowTime > (time_t) (eee->last_register_req + 30) )
+    {
+        eee->sn_wait = 0;
+        eee->sup_attempts = N2N_EDGE_SUP_ATTEMPTS;
+        send_register_super( eee, &(eee->supernode) );
+        eee->sn_wait = 1;
+        eee->last_register_req = nowTime;
+        PEERS_UNLOCK(eee);
+        return;
+    }
+
+    if ( eee->sn_wait && ( nowTime > (time_t) (eee->last_register_req + (eee->register_lifetime/10) ) ) )
+    {
+        /* fall through - fast retry */
+    }
+    else if ( nowTime < (time_t) (eee->last_register_req + eee->register_lifetime))
+    {
+        PEERS_UNLOCK(eee);
+        return; /* Too early */
+    }
+
+    if ( 0 == eee->sup_attempts )
+    {
+        ++(eee->sn_idx);
+        if (eee->sn_idx >= eee->sn_num) eee->sn_idx=0;
+        traceEvent(TRACE_WARNING, "Supernode not responding - moving to %u of %u",
+                   (unsigned int)eee->sn_idx, (unsigned int)eee->sn_num);
+        eee->sup_attempts = N2N_EDGE_SUP_ATTEMPTS;
+
+        /* 对该 supernode 尝试失败，增加避让次数并计算指数退避时间 */
+        eee->consecutive_reg_failures++;
+        if (eee->consecutive_reg_failures > 3) {
+            eee->consecutive_reg_failures = 3; /* 最大避让约 40 秒（原 6 次约 320 秒，降低以加快断线恢复） */
+        }
+        time_t backoff = 5 * (1 << eee->consecutive_reg_failures);
+        time_t jitter = rand() % 5;
+        eee->next_reg_time = nowTime + backoff + jitter;
+        traceEvent(TRACE_WARNING, "Backing off re-registration for %ld seconds due to failures", (long)(backoff + jitter));
+        
+        /* Re-resolve supernode address when switching to a different supernode */
+        if(eee->re_resolve_supernode_ip)
+        {
+            supernode2addr(&(eee->supernode), eee->sn_af, eee->sn_ip_array[eee->sn_idx]);
+            
+            /* Re-resolve alternate address for dual-stack registration */
+            {
+                int alt_af = (eee->supernode.family == AF_INET6) ? AF_INET : AF_INET6;
+                int can_resolve = (alt_af == AF_INET6) ? (eee->udp_sock6 != -1) : (eee->udp_sock != -1);
+                memset(&eee->supernode_alt, 0, sizeof(n2n_sock_t));
+                if (can_resolve) {
+                    supernode2addr(&eee->supernode_alt, alt_af, eee->sn_ip_array[eee->sn_idx]);
+                }
+            }
+        }
+    }
+    else
+    {
+        --(eee->sup_attempts);
+    }
+
+    /* Note: Domain re-resolution during normal registration is handled by
+     * check_supernode_domain_and_update() which runs every 300 seconds when idle. */
+
+    send_register_super( eee, &(eee->supernode) );
+    eee->sn_wait=1;
+    eee->last_register_req = nowTime;
+    PEERS_UNLOCK(eee);
+}
+
+/* @return 1 if destination is a peer, 0 if destination is supernode */
+static int find_peer_destination(n2n_edge_t * eee,
+                                 n2n_mac_t mac_address,
+                                 n2n_sock_t * destination)
+{
+    const struct peer_info *scan = eee->known_peers;
+    macstr_t mac_buf;
+    n2n_sock_str_t sockbuf;
+    time_t now = n2n_now();
+    int retval=0;
+
+    traceEvent(TRACE_DEBUG, "Searching destination peer for MAC %02X:%02X:%02X:%02X:%02X:%02X",
+               mac_address[0] & 0xFF, mac_address[1] & 0xFF, mac_address[2] & 0xFF,
+               mac_address[3] & 0xFF, mac_address[4] & 0xFF, mac_address[5] & 0xFF);
+
+    while(scan != NULL) {
+        traceEvent(TRACE_DEBUG, "Evaluating peer [MAC=%02X:%02X:%02X:%02X:%02X:%02X]",
+                   scan->mac_addr[0] & 0xFF, scan->mac_addr[1] & 0xFF, scan->mac_addr[2] & 0xFF,
+                   scan->mac_addr[3] & 0xFF, scan->mac_addr[4] & 0xFF, scan->mac_addr[5] & 0xFF
+            );
+
+        if((scan->last_seen > 0) &&
+           !scan->punch_failed &&
+           (memcmp(mac_address, scan->mac_addr, N2N_MAC_SIZE) == 0))
+        {
+            /* If never had direct P2P communication, use relay (中转保底) */
+            if (scan->direct_seen == 0) {
+                traceEvent(TRACE_DEBUG, "find_peer_destination: no direct_seen yet, using relay");
+                break;
+            }
+
+            /* If no direct P2P communication for 3s, fall back to relay */
+            if (scan->direct_seen > 0 && (now - scan->direct_seen) >= 3) {
+                traceEvent(TRACE_DEBUG, "find_peer_destination: direct_seen timeout, using relay");
+                break;
+            }
+
+            /* If keepalive probe is pending but peer was recently active, still use direct */
+            if (scan->last_probe_sent > 0 && (now - scan->last_seen) > KEEPALIVE_TOTAL_TIMEOUT) {
+                break; /* retval stays 0, use supernode as fallback */
+            }
+            
+            /* Single-channel routing: prefer IPv4 if available, fallback to IPv6 */
+            /* Each peer uses only ONE protocol stack (IPv4 or IPv6) */
+            /* IPv4 is more mature and has better NAT traversal reliability */
+            if (scan->sock.family == AF_INET && eee->udp_sock != -1) {
+                memcpy(destination, &scan->sock, sizeof(n2n_sock_t));
+            } else if (scan->sock6.family == AF_INET6 && eee->udp_sock6 != -1) {
+                memcpy(destination, &scan->sock6, sizeof(n2n_sock_t));
+            } else {
+                /* No valid direct address available */
+                break;
+            }
+            
+            retval=1;
+            break;
+        }
+        scan = scan->next;
+    }
+
+    if ( 0 == retval )
+    {
+        memcpy(destination, &(eee->supernode), sizeof(n2n_sock_t));
+    }
+
+    traceEvent(TRACE_DEBUG, "find_peer_address (%s) -> %s",
+               macaddr_str( mac_buf, mac_address ),
+               sock_to_cstr( sockbuf, destination ) );
+
+    return retval;
+}
+
+/* *********************************************** */
+
+static const struct option long_options[] = {
+  { "community",       required_argument, NULL, 'c' },
+  { "supernode-list",  required_argument, NULL, 'l' },
+  { "tun-device",      required_argument, NULL, 'd' },
+  { "euid",            required_argument, NULL, 'u' },
+  { "egid",            required_argument, NULL, 'g' },
+  { "help"   ,         no_argument,       NULL, 'h' },
+  { "verbose",         no_argument,       NULL, 'v' },
+  { "socks5",          required_argument, NULL, 'S' },
+  { "keepalive-max-interval", required_argument, NULL, 'i' },
+  { "query-mgmt",      optional_argument, NULL, 'Q' },
+  { NULL,              0,                 NULL,  0  }
+};
+
+/* ***************************************************** */
+
+/** Send an ecapsulated ethernet PACKET to a destination edge or broadcast MAC
+ *  address. */
+static int send_PACKET( n2n_edge_t * eee,
+                        n2n_mac_t dstMac,
+                        const uint8_t * pktbuf,
+                        size_t pktlen )
+{
+    int dest;
+    n2n_sock_str_t sockbuf;
+    n2n_sock_t destination;
+
+    /* hexdump( pktbuf, pktlen ); */
+
+    PEERS_LOCK(eee);
+    dest = find_peer_destination(eee, dstMac, &destination);
+    if (dest) ++(eee->tx_p2p);
+    else ++(eee->tx_sup);
+    PEERS_UNLOCK(eee);
+
+    traceEvent( TRACE_INFO, "send_PACKET to %s", sock_to_cstr( sockbuf, &destination ) );
+
+    sendto_sock( sock_for_dest(eee, &destination), pktbuf, pktlen, &destination );
+
+    /* If routing via supernode for a unicast peer, re-register with supernode
+     * and query peer's latest address - triggers full reconnect like a restart. */
+    if ( !dest && !is_multi_broadcast(dstMac) )
+    {
+        time_t now = n2n_now();
+        PEERS_LOCK(eee);
+        if (eee->consecutive_reg_failures > 0 && eee->next_reg_time > now) {
+            eee->next_reg_time = 0;
+            eee->consecutive_reg_failures = 0;
+            traceEvent(TRACE_NORMAL, "Relaying packet: clearing registration backoff state to trigger re-registration");
+        }
+        struct peer_info *p = find_peer_by_mac(eee->pending_peers, dstMac);
+        if ( !p ) p = find_peer_by_mac(eee->known_peers, dstMac);
+        int do_query;
+        if ( !p ) {
+            p = calloc(1, sizeof(struct peer_info));
+            if (p) {
+                memcpy(p->mac_addr, dstMac, N2N_MAC_SIZE);
+                p->last_query_sent = now;
+                p->last_seen = now;
+                peer_list_add(&eee->pending_peers, p);
+            }
+            do_query = 1;
+        } else {
+            do_query = ((now - p->last_query_sent) >= 5);
+            p->last_query_sent = now;
+        }
+        PEERS_UNLOCK(eee);
+
+        if (do_query && p) {
+            update_supernode_reg(eee, now);
+            send_query_peer(eee, dstMac);
+        }
+    }
+
+    return 0;
+}
+
+/* Choose the transop for Tx. This should be based on the newest valid
+ * cipherspec in the key schedule.
+ *
+ * Never fall back to NULL tranform unless no key sources were specified. It is
+ * better to render edge inoperative than to expose user data in the clear. In
+ * the case where all SAs are expired an arbitrary transform will be chosen for
+ * Tx. It will fail having no valid SAs but one must be selected.
+ */
+static size_t edge_choose_tx_transop( const n2n_edge_t * eee )
+{
+    if (eee->null_transop) return N2N_TRANSOP_NULL_IDX;
+    return eee->tx_transop_idx;
+}
+
+/** A layer-2 packet was received at the tunnel and needs to be sent via UDP. */
+static void send_packet2net(n2n_edge_t * eee,
+                            uint8_t *tap_pkt, size_t len)
+{
+    ipstr_t ip_buf;
+    n2n_mac_t destMac;
+
+    n2n_common_t cmn;
+    n2n_PACKET_t pkt;
+
+    uint8_t pktbuf[N2N_PKT_BUF_SIZE];
+    size_t idx=0;
+    size_t tx_transop_idx=0;
+
+    ether_hdr_t eh;
+
+    /* tap_pkt is not aligned so we have to copy to aligned memory */
+    memcpy( &eh, tap_pkt, sizeof(ether_hdr_t) );
+
+    /* Discard IP packets that are not originated by this hosts */
+    if(!(eee->allow_routing)) {
+        if(htons(0x0800) == eh.type) {
+            /* This is an IP packet from the local source address - not forwarded. */
+#define ETH_FRAMESIZE 14
+#define IP4_SRCOFFSET 12
+            uint32_t dst;
+            memcpy(&dst, &tap_pkt[ETH_FRAMESIZE + IP4_SRCOFFSET], sizeof(dst));
+
+            /* Note: all elements of the_ip are in network order */
+            if( dst != eee->device.ip_addr) {
+                /* This is a packet that needs to be routed */
+                traceEvent(TRACE_INFO, "Discarding routed packet [%s]",
+                           inet_ntop(AF_INET, &dst, ip_buf, sizeof(ip_buf)));
+                return;
+            } else {
+                /* This packet is originated by us */
+            }
+        } else if(htons(0x86dd) == eh.type) {
+            /* IPv6 package */
+#define IP6_SRCOFFSET 8
+            struct in6_addr dst6;
+            memcpy(&dst6, &tap_pkt[ETH_FRAMESIZE + IP6_SRCOFFSET], sizeof(dst6));
+            if( memcmp(&dst6, &eee->device.ip6_addr, IPV6_SIZE ) != 0 ) {
+                traceEvent(TRACE_INFO, "Discarding routed packet [%s]",
+                           inet_ntop(AF_INET6, &dst6, ip_buf, sizeof(ip_buf)));
+                return;
+            }
+        }
+    }
+
+    /* Optionally compress then apply transforms, eg encryption. */
+
+    /* Once processed, send to destination in PACKET */
+
+    memcpy( destMac, tap_pkt, N2N_MAC_SIZE ); /* dest MAC is first in ethernet header */
+
+    memset( &cmn, 0, sizeof(cmn) );
+    cmn.ttl = N2N_DEFAULT_TTL;
+    cmn.pc = n2n_packet;
+    cmn.flags=0; /* no options, not from supernode, no socket */
+    memcpy( cmn.community, eee->community_name, N2N_COMMUNITY_SIZE );
+
+    memset( &pkt, 0, sizeof(pkt) );
+    memcpy( pkt.srcMac, eee->device.mac_addr, N2N_MAC_SIZE);
+    memcpy( pkt.dstMac, destMac, N2N_MAC_SIZE);
+
+    tx_transop_idx = edge_choose_tx_transop( eee );
+
+    pkt.sock.family=0; /* do not encode sock */
+    pkt.transform = eee->transop[tx_transop_idx].transform_id;
+
+    idx=0;
+    encode_PACKET( pktbuf, &idx, &cmn, &pkt );
+    traceEvent( TRACE_DEBUG, "encoded PACKET header of size=%u transform %u (idx=%u)",
+                (unsigned int)idx, (unsigned int)pkt.transform, (unsigned int)tx_transop_idx );
+
+    idx += eee->transop[tx_transop_idx].fwd( &(eee->transop[tx_transop_idx]),
+                                             pktbuf+idx, N2N_PKT_BUF_SIZE-idx,
+                                             tap_pkt, len, destMac );
+    ++(eee->transop[tx_transop_idx].tx_cnt); /* stats */
+
+    send_PACKET( eee, destMac, pktbuf, idx ); /* to peer or supernode */
+}
+
+/** Destination MAC 33:33:0:00:00:00 - 33:33:FF:FF:FF:FF is reserved for IPv6
+ *  neighbour discovery.
+ */
+static int is_ip6_discovery( const void * buf, size_t bufsize )
+{
+    int retval = 0;
+
+    if ( bufsize >= sizeof(ether_hdr_t) )
+    {
+        /* copy to aligned memory */
+        ether_hdr_t eh;
+        memcpy( &eh, buf, sizeof(ether_hdr_t) );
+
+        if ( (0x33 == eh.dhost[0]) &&
+             (0x33 == eh.dhost[1]) )
+        {
+            retval = 1; /* This is an IPv6 multicast packet [RFC2464]. */
+        }
+    }
+    return retval;
+}
+
+/** Destination 01:00:5E:00:00:00 - 01:00:5E:7F:FF:FF is multicast ethernet.
+ */
+static int is_ethMulticast( const void * buf, size_t bufsize )
+{
+    int retval = 0;
+
+    /* Match 01:00:5E:00:00:00 - 01:00:5E:7F:FF:FF */
+    if ( bufsize >= sizeof(ether_hdr_t) )
+    {
+        /* copy to aligned memory */
+        ether_hdr_t eh;
+        memcpy( &eh, buf, sizeof(ether_hdr_t) );
+
+        if ( (0x01 == eh.dhost[0]) &&
+             (0x00 == eh.dhost[1]) &&
+             (0x5E == eh.dhost[2]) &&
+             (0 == (0x80 & eh.dhost[3])) )
+        {
+            retval = 1; /* This is an ethernet multicast packet [RFC1112]. */
+        }
+    }
+    return retval;
+}
+
+static void send_gratuitous_arp(n2n_edge_t *eee) {
+    if (eee->device.ip_addr == 0) return;
+
+    struct n2n_arp_hdr arp_req;
+    memset(&arp_req, 0, sizeof(arp_req));
+    memset(arp_req.dst_mac, 0xFF, 6);
+    memcpy(arp_req.src_mac, eee->device.mac_addr, 6);
+    arp_req.eth_type = htons(0x0806);
+    arp_req.hw_type = htons(1);
+    arp_req.proto_type = htons(0x0800);
+    arp_req.hw_size = 6;
+    arp_req.proto_size = 4;
+    arp_req.opcode = htons(1); /* ARP Request (gratuitous) */
+    memcpy(arp_req.sender_mac, eee->device.mac_addr, 6);
+    arp_req.sender_ip = eee->device.ip_addr;
+    memset(arp_req.target_mac, 0, 6);
+    arp_req.target_ip = eee->device.ip_addr;
+
+    traceEvent(TRACE_INFO, "Sending broadcast gratuitous ARP to register virtual IP across network");
+    send_packet2net(eee, (unsigned char*)&arp_req, sizeof(arp_req));
+}
+
+/** Read a single packet from the TAP interface, process it and write out the
+ *  corresponding packet to the cooked socket.
+ */
+static void readFromTAPSocket( n2n_edge_t * eee )
+{
+    /* tun -> remote */
+    uint8_t             eth_pkt[N2N_PKT_BUF_SIZE];
+    macstr_t            mac_buf;
+    ssize_t             len;
+retry:
+    len = tuntap_read( &(eee->device), eth_pkt, N2N_PKT_BUF_SIZE );
+
+    if( (len <= 0) || (len > N2N_PKT_BUF_SIZE) )
+    {
+#ifdef _WIN32
+        DWORD err = GetLastError();
+        W32_ERROR(err, error);
+        traceEvent(TRACE_WARNING, "read()=%d [%d/%ls]", (signed int)len, err, error);
+        W32_ERROR_FREE(error);
+        if (ERROR_OPERATION_ABORTED == err) {
+retry2:
+            traceEvent(TRACE_NORMAL, "Restart TAP device");
+            if (tuntap_restart( &eee->device ) < 0) {
+                Sleep(2000);
+                goto retry2;
+            }
+            goto retry;
+        }
+#else
+        traceEvent(TRACE_WARNING, "read()=%d [%d/%s]", (signed int)len, errno, strerror(errno));
+#endif
+    }
+    else
+    {
+        const uint8_t * mac = eth_pkt;
+        traceEvent(TRACE_INFO, "### Rx TAP packet (%4d) for %s",
+                   (signed int)len, macaddr_str(mac_buf, mac) );
+
+        /* don't filter ip6_discovery this is needed for ip6 connectivity */
+        if ( eee->drop_multicast && (
+             is_ethMulticast( eth_pkt, len) /* || is_ip6_discovery( eth_pkt, len ) */
+            ) )
+        {
+            traceEvent(TRACE_DEBUG, "Dropping multicast");
+        }
+        else
+        {
+            send_packet2net(eee, eth_pkt, len);
+        }
+    }
+}
+
+/** A PACKET has arrived containing an encapsulated ethernet datagram - usually
+ *  encrypted. */
+static int handle_PACKET( n2n_edge_t * eee,
+                          const n2n_common_t * cmn,
+                          const n2n_PACKET_t * pkt,
+                          const n2n_sock_t * orig_sender,
+                          uint8_t * payload,
+                          size_t psize )
+{
+    ssize_t             data_sent_len;
+    uint8_t             from_supernode;
+    uint8_t *           eth_payload=NULL;
+    int                 retval = -1;
+    time_t              now;
+
+    now = n2n_now();
+
+    traceEvent( TRACE_DEBUG, "handle_PACKET size %u transform %u",
+                (unsigned int)psize, (unsigned int)pkt->transform );
+    /* hexdump( payload, psize ); */
+
+    from_supernode= cmn->flags & N2N_FLAGS_FROM_SUPERNODE;
+
+    if (from_supernode) {
+        ++(eee->rx_sup);
+        eee->last_sup=now;
+    } else {
+        ++(eee->rx_p2p);
+        eee->last_p2p=now;
+    }
+
+    /* Update the sender in peer table entry */
+    PEERS_LOCK(eee);
+    struct peer_info *scan = find_peer_by_mac(eee->known_peers, pkt->srcMac);
+    if (NULL == scan) {
+        struct peer_info *pscan = find_peer_by_mac(eee->pending_peers, pkt->srcMac);
+        if (from_supernode && pscan) {
+            pscan->last_seen = now; /* 仅更新中转节点的活跃时间，不调用 try_send_register 以防 IP 污染和参数重置 */
+        } else {
+            try_send_register(eee, from_supernode, pkt->srcMac, orig_sender);
+        }
+    } else if (!from_supernode) {
+        /* P2P packet: refresh direct communication timestamp */
+        scan->direct_seen = now;
+        scan->last_probe_sent = 0;
+        scan->keepalive_fails = 0;
+        
+        /* Check which protocol this peer is using */
+        int peer_uses_ipv4 = (scan->sock.family == AF_INET);
+        int peer_uses_ipv6 = (scan->sock6.family == AF_INET6);
+        int packet_is_ipv4 = (orig_sender->family == AF_INET);
+        
+        /* Only update if packet matches peer's active protocol */
+        if ((peer_uses_ipv4 && packet_is_ipv4) || (peer_uses_ipv6 && !packet_is_ipv4)) {
+            n2n_sock_t *expected_sock = peer_uses_ipv4 ? &scan->sock : &scan->sock6;
+            if (0 != sock_equal(expected_sock, orig_sender)) {
+                update_peer_address(eee, from_supernode, pkt->srcMac, orig_sender, now);
+            } else {
+                scan->last_seen = now;
+            }
+        } else {
+            /* Packet from different protocol family - just update last_seen */
+            scan->last_seen = now;
+        }
+    } else {
+        /* Relayed packet from known peer.
+         * 如果直连通道已经有一段时间（比如超过 10 秒）没有收到直连包了，说明直连可能已断开，
+         * 需要移回 pending_peers 进行重新打洞（中转保底：后台重新打洞）。
+         * 如果直连通道在 10 秒内仍有通信（包括直连刚成功的情况），则这只是网络延迟中转包，忽略之。 */
+        int need_repunch = 0;
+        if (scan->last_connection_type != 1 && scan->direct_seen > 0 && (now - scan->direct_seen) > 10) {
+            need_repunch = 1;
+        }
+
+        if (need_repunch) {
+            macstr_t mac_buf2;
+            traceEvent(TRACE_INFO, "Relayed packet: %s direct link inactive for %lds, move to pending for re-punch",
+                       macaddr_str(mac_buf2, pkt->srcMac), (long)(now - scan->direct_seen));
+
+            struct peer_info *prev = NULL, *s = eee->known_peers;
+            while (s && s != scan) { prev = s; s = s->next; }
+            if (s) {
+                if (prev) prev->next = s->next;
+                else eee->known_peers = s->next;
+                s->next = eee->pending_peers;
+                eee->pending_peers = s;
+                s->punch_failed = 0;
+                s->punch_start_time = 0;
+                s->punch_retry_count = 0;
+                s->punch_reset_time = 0;
+                s->lan_punch_done = 0;
+                s->lan_punch_start = 0;
+                s->direct_seen = 0;
+                s->last_probe_sent = 0;
+                s->keepalive_fails = 0;
+                s->register_retry_count = 0;
+                s->psp_logged = 0;
+                s->p2p_logged = 0;
+                start_punch(eee, s);
+            }
+        } else {
+            scan->last_seen = now;
+            if (scan->last_connection_type == 1) {
+                scan->last_probe_sent = 0;
+                scan->keepalive_fails = 0;
+            }
+        }
+    }
+    PEERS_UNLOCK(eee);
+
+    /* Handle transform. */
+    {
+        uint8_t decodebuf[N2N_PKT_BUF_SIZE];
+        size_t eth_size;
+        int rx_transop_idx=0;
+
+        rx_transop_idx = transop_enum_to_index(pkt->transform);
+
+        if ( rx_transop_idx >= 0 )
+        {
+            eth_payload = decodebuf;
+            eth_size = eee->transop[rx_transop_idx].rev( &(eee->transop[rx_transop_idx]),
+                                                         eth_payload, N2N_PKT_BUF_SIZE,
+                                                         payload, psize, pkt->srcMac );
+            ++(eee->transop[rx_transop_idx].rx_cnt); /* stats */
+
+            /* Write ethernet packet to tap device. */
+            traceEvent( TRACE_INFO, "sending to TAP %u", (unsigned int)eth_size );
+
+            /* Extract sender's virtual IP from first packet if not yet known */
+            if ( eth_size >= 34 ) {
+                uint16_t ethertype = (eth_payload[12] << 8) | eth_payload[13];
+                uint32_t src_ip = 0;
+                struct peer_info *sp;
+                if ( ethertype == 0x0800 && eth_size >= 34 ) {
+                    memcpy(&src_ip, eth_payload + 26, 4);
+                } else if ( ethertype == 0x0806 && eth_size >= 42 ) {
+                    memcpy(&src_ip, eth_payload + 28, 4);
+                }
+                if ( src_ip != 0 ) {
+                    PEERS_LOCK(eee);
+                    sp = find_peer_by_mac(eee->known_peers, pkt->srcMac);
+                    if ( !sp ) sp = find_peer_by_mac(eee->pending_peers, pkt->srcMac);
+                    if ( sp && sp->assigned_ip == 0 ) {
+                        sp->assigned_ip = ntohl(src_ip);
+                        macstr_t mac_buf;
+                        n2n_sock_str_t sockbuf;
+                        struct in_addr vip;
+                        vip.s_addr = htonl(sp->assigned_ip);
+                        traceEvent(TRACE_DEBUG, "[P2P Punch] Sniffed peer virtual IP: MAC=%s, Virtual IP=%s, WAN=%s",
+                                   macaddr_str(mac_buf, sp->mac_addr), inet_ntoa(vip), sock_to_cstr(sockbuf, &sp->sock));
+                    }
+                    PEERS_UNLOCK(eee);
+                }
+            }
+
+            data_sent_len = tuntap_write(&(eee->device), eth_payload, eth_size);
+
+            if (data_sent_len == eth_size)
+            {
+                retval = 0;
+            }
+        }
+        else
+        {
+            traceEvent( TRACE_ERROR, "handle_PACKET dropped unknown transform enum %u",
+                        (unsigned int)pkt->transform );
+        }
+    }
+
+    return retval;
+}
+
+static void query_mgmt_port(int port) {
+#ifndef INVALID_SOCKET
+#define INVALID_SOCKET (-1)
+#endif
+    SOCKET fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd == INVALID_SOCKET) {
+        fprintf(stderr, "Failed to create socket\n");
+        exit(1);
+    }
+
+#ifdef _WIN32
+    DWORD tv = 1000; /* 1000ms超时 */
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+#else
+    struct timeval tv;
+    tv.tv_sec = 1;
+    tv.tv_usec = 0; /* 1000ms超时 */
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+
+    /* 显式绑定到 127.0.0.1，以确保源 IP 必定是 Loopback 地址，从而能通过 edge 接收端的 localhost 安全验证 */
+    struct sockaddr_in local_bind;
+    memset(&local_bind, 0, sizeof(local_bind));
+    local_bind.sin_family = AF_INET;
+    local_bind.sin_port = htons(0);
+    local_bind.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(fd, (struct sockaddr*)&local_bind, sizeof(local_bind)) < 0) {
+        fprintf(stderr, "Failed to bind to localhost loopback\n");
+        closesocket(fd);
+        exit(1);
+    }
+
+    struct sockaddr_in target;
+    memset(&target, 0, sizeof(target));
+    target.sin_family = AF_INET;
+    target.sin_port = htons(port);
+    target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    char req = '\n';
+    if (sendto(fd, &req, 1, 0, (struct sockaddr*)&target, sizeof(target)) < 0) {
+        fprintf(stderr, "Failed to send query request to port %d\n", port);
+        closesocket(fd);
+        exit(1);
+    }
+
+    char buf[N2N_PKT_BUF_SIZE];
+    ssize_t len;
+    while ((len = recv(fd, buf, sizeof(buf) - 1, 0)) > 0) {
+        buf[len] = '\0';
+        printf("%s", buf);
+    }
+    
+    closesocket(fd);
+    exit(0);
+}
+
+/** Read a datagram from the management UDP socket and take appropriate
+ *  action. */
+static void readFromMgmtSocket(n2n_edge_t *eee, int *keep_running) {
+    uint8_t udp_buf[N2N_PKT_BUF_SIZE];      /* Complete UDP packet */
+    ssize_t recvlen;
+    _unused_ ssize_t sendlen;
+#ifdef _WIN32
+    struct sockaddr_storage sender_sock;
+#else
+    struct sockaddr_un sender_sock;
+#endif
+    socklen_t i;
+    size_t msg_len;
+    time_t now;
+
+    now = n2n_now();
+    i = sizeof(sender_sock);
+    recvlen = recvfrom(eee->mgmt_sock, udp_buf, N2N_PKT_BUF_SIZE, 0/*flags*/,
+                      (struct sockaddr*) &sender_sock, &i);
+    if (i > 0) {
+#ifndef _WIN32
+        if (((struct sockaddr*) &sender_sock)->sa_family == AF_UNIX) {
+            traceEvent( TRACE_INFO, "mgmt pkg from %s", ((struct sockaddr_un*) &sender_sock)->sun_path );
+        } else {
+#endif
+            {
+                char tmp[INET6_ADDRSTRLEN] = "unknown";
+                int is_localhost = 0;
+                if (((struct sockaddr*)&sender_sock)->sa_family == AF_INET) {
+                    inet_ntop(AF_INET, &((struct sockaddr_in*)&sender_sock)->sin_addr, tmp, sizeof(tmp));
+                    uint32_t addr = ((struct sockaddr_in*)&sender_sock)->sin_addr.s_addr;
+                    is_localhost = (addr == htonl(INADDR_LOOPBACK)) || (addr == 0);
+                } else if (((struct sockaddr*)&sender_sock)->sa_family == AF_INET6) {
+                    inet_ntop(AF_INET6, &((struct sockaddr_in6*)&sender_sock)->sin6_addr, tmp, sizeof(tmp));
+                    struct in6_addr *a6 = &((struct sockaddr_in6*)&sender_sock)->sin6_addr;
+                    is_localhost = (memcmp(a6, &in6addr_loopback, sizeof(*a6)) == 0);
+                }
+                traceEvent( TRACE_INFO, "mgmt pkg from %s", tmp);
+                if (!is_localhost) {
+                    traceEvent( TRACE_WARNING, "mgmt request from non-localhost %s rejected", tmp);
+                    return;
+                }
+            }
+#ifndef _WIN32
+        }
+#endif
+    }
+    if (recvlen < 0) {
+#ifdef _WIN32
+        int err = WSAGetLastError();
+        char fallback[256];
+        const char *message = n2n_win32_format_error(err, fallback, sizeof(fallback));
+        traceEvent( TRACE_ERROR, "mgmt recvfrom failed (%d): %s", err, message );
+#else
+        traceEvent(TRACE_ERROR, "mgmt recvfrom failed with %s", strerror(errno));
+#endif
+        return; /* failed to receive data from UDP */
+    }
+
+    /* Handle commands */
+    if (recvlen >= 4) {
+        if (0 == memcmp(udp_buf, "stop", 4)) {
+            traceEvent(TRACE_ERROR, "stop command received.");
+            *keep_running = 0;
+            return;
+        }
+
+        if (0 == memcmp(udp_buf, "help", 4)) {
+            msg_len = 0;
+            msg_len += snprintf((char*)(udp_buf + msg_len), (N2N_PKT_BUF_SIZE - msg_len),
+                                "Help for edge management console:\n"
+                                "  stop    Gracefully exit edge\n"
+                                "  help    This help message\n"
+                                "  +verb   Increase verbosity of logging\n"
+                                "  -verb   Decrease verbosity of logging\n"
+                                "  <enter> Display statistics\n\n");
+            sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
+                   (struct sockaddr*) &sender_sock, i);
+            return;
+        }
+    }
+
+    if (recvlen >= 5) {
+        if (0 == memcmp(udp_buf, "+verb", 5)) {
+            msg_len = 0;
+            ++traceLevel;
+            traceEvent(TRACE_ERROR, "+verb traceLevel=%d", traceLevel);
+            msg_len += snprintf((char*) (udp_buf + msg_len), (N2N_PKT_BUF_SIZE - msg_len),
+                                "> +OK traceLevel=%d\n", traceLevel);
+            sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
+                   (struct sockaddr*) &sender_sock, i);
+            return;
+        }
+
+        if (0 == memcmp(udp_buf, "-verb", 5)) {
+            msg_len = 0;
+            if (traceLevel > 0) {
+                --traceLevel;
+                msg_len += snprintf((char*) (udp_buf + msg_len), (N2N_PKT_BUF_SIZE - msg_len),
+                                    "> -OK traceLevel=%d\n", traceLevel);
+            } else {
+                msg_len += snprintf((char*) (udp_buf + msg_len), (N2N_PKT_BUF_SIZE - msg_len),
+                                    "> -NOK traceLevel=%d\n", traceLevel);
+            }
+            traceEvent(TRACE_ERROR, "-verb traceLevel=%d", traceLevel);
+            sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
+                   (struct sockaddr*) &sender_sock, i);
+            return;
+        }
+    }
+
+    traceEvent(TRACE_DEBUG, "mgmt status rq");
+
+    /* Send community info */
+    msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE,
+                       "community: %s\n", eee->community_name);
+    sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
+           (struct sockaddr*) &sender_sock, i);
+
+    /* Send header */
+    msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE,
+                       " id  mac                virt_ip          wan_ip                                            ver      os\n");
+    msg_len += snprintf((char*) (udp_buf + msg_len), (N2N_PKT_BUF_SIZE - msg_len),
+                        "---v2.3----------------------------------------------------------------------------------------------------\n");
+    sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
+           (struct sockaddr*) &sender_sock, i);
+
+    /* Send PsP_with section */
+    msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE, "PsP_with:\n");
+    sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
+           (struct sockaddr*) &sender_sock, i);
+
+    macstr_t mac;
+    n2n_sock_str_t sockaddr;
+    struct peer_info* peer;
+    int id = 1;
+
+    PEERS_LOCK(eee);
+
+    peer = eee->pending_peers;
+    while(peer) {
+        /* Skip if same virtual IP as local edge */
+        if (peer->assigned_ip == ntohl(eee->device.ip_addr)) {
+            peer = peer->next;
+            continue;
+        }
+        sock_to_cstr(sockaddr, &peer->sock);
+        const char *version = (peer->version[0] != '\0') ? peer->version : "unknown";
+        const char *os_name = (peer->os_name[0] != '\0') ? peer->os_name : "unknown";
+
+        /* Format virtual IP */
+        char virt_ip[16] = "-";
+        if (peer->assigned_ip != 0) {
+            struct in_addr addr;
+            addr.s_addr = htonl(peer->assigned_ip);
+            inet_ntop(AF_INET, &addr, virt_ip, sizeof(virt_ip));
+        }
+
+        msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE,
+                           " %2u  %-17s  %-15s  %-48s  %-7s  %s\n",
+                           id++,
+                           macaddr_str(mac, peer->mac_addr),
+                           virt_ip,
+                           sock_to_cstr(sockaddr, &peer->sock),
+                           version,
+                           os_name);
+        sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
+               (struct sockaddr*) &sender_sock, i);
+        peer = peer->next;
+    }
+
+    peer = eee->known_peers;
+    while(peer) {
+        /* Skip if same virtual IP as local edge */
+        if (peer->last_connection_type != 2) {
+            if (peer->assigned_ip == ntohl(eee->device.ip_addr)) {
+                peer = peer->next;
+                continue;
+            }
+            sock_to_cstr(sockaddr, &peer->sock);
+            const char *version = (peer->version[0] != '\0') ? peer->version : "unknown";
+            const char *os_name = (peer->os_name[0] != '\0') ? peer->os_name : "unknown";
+
+            /* Format virtual IP */
+            char virt_ip[16] = "-";
+            if (peer->assigned_ip != 0) {
+                struct in_addr addr;
+                addr.s_addr = htonl(peer->assigned_ip);
+                inet_ntop(AF_INET, &addr, virt_ip, sizeof(virt_ip));
+            }
+
+            msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE,
+                               " %2u  %-17s  %-15s  %-48s  %-7s  %s\n",
+                               id++,
+                               macaddr_str(mac, peer->mac_addr),
+                               virt_ip,
+                               sock_to_cstr(sockaddr, &peer->sock),
+                               version,
+                               os_name);
+            sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
+                   (struct sockaddr*) &sender_sock, i);
+        }
+        peer = peer->next;
+    }
+
+    /* Send P2P_with section */
+    msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE, "P2P_with:\n");
+    sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
+           (struct sockaddr*) &sender_sock, i);
+
+    peer = eee->known_peers;
+    id = 1;
+    while(peer) {
+        /* Skip if same virtual IP as local edge */
+        if (peer->last_connection_type == 2) {
+            if (peer->assigned_ip == ntohl(eee->device.ip_addr)) {
+                peer = peer->next;
+                continue;
+            }
+            sock_to_cstr(sockaddr, &peer->sock);
+            const char *version = (peer->version[0] != '\0') ? peer->version : "unknown";
+            const char *os_name = (peer->os_name[0] != '\0') ? peer->os_name : "unknown";
+
+            /* Format virtual IP */
+            char virt_ip[16] = "-";
+            if (peer->assigned_ip != 0) {
+                struct in_addr addr;
+                addr.s_addr = htonl(peer->assigned_ip);
+                inet_ntop(AF_INET, &addr, virt_ip, sizeof(virt_ip));
+            }
+
+            msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE,
+                               " %2u  %-17s  %-15s  %-48s  %-7s  %s\n",
+                               id++,
+                               macaddr_str(mac, peer->mac_addr),
+                               virt_ip,
+                               sock_to_cstr(sockaddr, &peer->sock),
+                               version,
+                               os_name);
+            sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
+                   (struct sockaddr*) &sender_sock, i);
+        }
+        peer = peer->next;
+    }
+
+    PEERS_UNLOCK(eee);
+
+    /* Send supernode info */
+    const char *sn_support;
+    if (eee->sn_ipv4_support && eee->sn_ipv6_support)
+        sn_support = "IPv4+IPv6";
+    else if (eee->sn_ipv6_support)
+        sn_support = "IPv6";
+    else if (eee->sn_ipv4_support)
+        sn_support = "IPv4";
+    else
+        sn_support = "unknown";
+
+    msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE, "Supernodes\n");
+    sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
+           (struct sockaddr*) &sender_sock, i);
+    msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE,
+                       "  l* |  %s | v%s | conn:%s | sn_caps:%s\n",
+                       eee->sn_ip_array[eee->sn_idx],
+                       eee->supernode_version,
+                       (eee->supernode.family == AF_INET6) ? "IPv6" : "IPv4",
+                       sn_support);
+    sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
+           (struct sockaddr*) &sender_sock, i);
+
+    /* Send statistics */
+    msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE,
+                       "----------------------------------------------------------------------------------------------------v2.3---\n");
+    sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
+           (struct sockaddr*) &sender_sock, i);
+
+    time_t uptime = now - eee->start_time;
+    int days = uptime / 86400;
+    int hours = (uptime % 86400) / 3600;
+    {
+        char sup_str[32], p2p_str[32];
+        if (eee->last_sup) snprintf(sup_str, sizeof(sup_str), "%lus ago", (unsigned long)(now - eee->last_sup));
+        else strcpy(sup_str, "never");
+        if (eee->last_p2p) snprintf(p2p_str, sizeof(p2p_str), "%lus ago", (unsigned long)(now - eee->last_p2p));
+        else strcpy(p2p_str, "never");
+        msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE,
+                           "uptime %d_%dh | pend/known_peers %u/%u | last_super/p2p %s/%s\n",
+                           days, hours,
+                           (unsigned int)peer_list_size(eee->pending_peers),
+                           (unsigned int)peer_list_size(eee->known_peers),
+                           sup_str, p2p_str);
+    }
+    sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
+           (struct sockaddr*) &sender_sock, i);
+
+    msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE,
+                       "transop %u,%u | super %u,%u | p2p %u,%u\n",
+                       (unsigned int)eee->transop[N2N_TRANSOP_NULL_IDX].tx_cnt,
+                       (unsigned int)eee->transop[N2N_TRANSOP_NULL_IDX].rx_cnt,
+                       (unsigned int)eee->tx_sup,
+                       (unsigned int)eee->rx_sup,
+                       (unsigned int)eee->tx_p2p,
+                       (unsigned int)eee->rx_p2p);
+    sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
+           (struct sockaddr*) &sender_sock, i);
+
+    msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE,
+                       "\nType \"help\" to see more commands.\n");
+    sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
+           (struct sockaddr*) &sender_sock, i);
+}
+
+static void handleIPSocketPacket( n2n_edge_t * eee, uint8_t * udp_buf, ssize_t recvlen, struct sockaddr_in6 * sender_sock_in )
+{
+    struct sockaddr_in6 sender_sock = *sender_sock_in;
+    n2n_common_t        cmn; /* common fields in the packet header */
+    static int          first_ok_message_shown = 0;
+
+    n2n_sock_str_t      sockbuf1;
+    n2n_sock_str_t      sockbuf2; /* don't clobber sockbuf1 if writing two addresses to trace */
+    macstr_t            mac_buf1;
+    macstr_t            mac_buf2;
+
+    size_t              rem;
+    size_t              idx;
+    size_t              msg_type;
+    uint8_t             from_supernode;
+    n2n_sock_t          sender;
+    n2n_sock_t *        orig_sender = NULL;
+    time_t              now = 0;
+
+    /* Determine sender address from socket family */
+    sender.family = (uint8_t) sender_sock.sin6_family;
+    if (AF_INET == sender.family) {
+        struct sockaddr_in* sock = (struct sockaddr_in*) &sender_sock;
+        sender.port = ntohs(sock->sin_port);
+        memcpy( &(sender.addr.v4), &(sock->sin_addr), IPV4_SIZE );
+    } else if (AF_INET6 == sender.family) {
+        sender.port = ntohs(sender_sock.sin6_port);
+        memcpy( &(sender.addr.v6), &(sender_sock.sin6_addr), IPV6_SIZE );
+    }
+
+    /* The packet may not have an orig_sender socket spec. So default to last
+     * hop as sender. */
+    orig_sender=&sender;
+
+    traceEvent(TRACE_INFO, "### Rx N2N UDP (%d) from %s",
+               (signed int) recvlen, sock_to_cstr(sockbuf1, &sender) );
+
+    /* hexdump( udp_buf, recvlen ); */
+
+    rem = recvlen; /* Counts down bytes of packet to protect against buffer overruns. */
+    idx = 0; /* marches through packet header as parts are decoded. */
+    if ( decode_common(&cmn, udp_buf, &rem, &idx) < 0 )
+    {
+        traceEvent( TRACE_ERROR, "Failed to decode common section in N2N_UDP" );
+        return; /* failed to decode packet */
+    }
+
+    now = n2n_now();
+
+    msg_type = cmn.pc;
+    from_supernode= cmn.flags & N2N_FLAGS_FROM_SUPERNODE;
+
+    if( 0 == memcmp(cmn.community, eee->community_name, N2N_COMMUNITY_SIZE) )
+    {
+        if( msg_type == MSG_TYPE_PACKET)
+        {
+            /* process PACKET - most frequent so first in list. */
+            n2n_PACKET_t pkt;
+
+            decode_PACKET( &pkt, &cmn, udp_buf, &rem, &idx );
+
+            if ( pkt.sock.family )
+            {
+                orig_sender = &(pkt.sock);
+            }
+
+            traceEvent(TRACE_INFO, "Rx PACKET from %s (%s)",
+                       sock_to_cstr(sockbuf1, &sender),
+                       sock_to_cstr(sockbuf2, orig_sender) );
+
+            handle_PACKET( eee, &cmn, &pkt, orig_sender, udp_buf + idx, recvlen - idx );
+        }
+        else if(msg_type == MSG_TYPE_REGISTER)
+        {
+            /* Another edge is registering with us */
+            n2n_REGISTER_t reg;
+
+            decode_REGISTER( &reg, &cmn, udp_buf, &rem, &idx );
+
+            if ( reg.sock.family &&
+                 eee->my_public_sock.family == AF_INET &&
+                 sender.family == AF_INET &&
+                 memcmp(eee->my_public_sock.addr.v4, sender.addr.v4, IPV4_SIZE) == 0 )
+            {
+                orig_sender = &(reg.sock);
+            }
+
+            traceEvent(TRACE_INFO, "Rx REGISTER src=%s dst=%s from peer %s (%s)",
+                       macaddr_str( mac_buf1, reg.srcMac ),
+                       macaddr_str( mac_buf2, reg.dstMac ),
+                       sock_to_cstr(sockbuf1, &sender),
+                       sock_to_cstr(sockbuf2, orig_sender) );
+
+            if ( 0 == memcmp(reg.dstMac, (eee->device.mac_addr), 6) ||
+                 0 == memcmp(reg.dstMac, "\x00\x00\x00\x00\x00\x00", 6) )
+            {
+                PEERS_LOCK(eee);
+                struct peer_info *scan = find_peer_by_mac(eee->known_peers, reg.srcMac);
+                if (NULL == scan) {
+                    struct peer_info *pending = NULL;
+                    if ( reg.sock.family != 0 && reg.sock.port != 0 && eee->local_sock_ena )
+                    {
+                        n2n_sock_t lan_sock = reg.sock;
+                        if (lan_sock.port == 0) {
+                            lan_sock.port = orig_sender->port;
+                        }
+                        traceEvent(TRACE_INFO, "Rx REGISTER with LAN addr %s - trying LAN direct",
+                                   sock_to_cstr(sockbuf1, &lan_sock));
+                        pending = try_send_register_lan(eee, from_supernode, reg.srcMac, orig_sender, &lan_sock);
+                    } else {
+                        pending = try_send_register(eee, from_supernode, reg.srcMac, orig_sender);
+                    }
+                    /* 直接使用返回的 pending 指针，免去多余的链表二次检索，高性能填充 */
+                    if (pending) {
+                        if (reg.version[0]) {
+                            strncpy(pending->version, reg.version, sizeof(pending->version) - 1);
+                            pending->version[sizeof(pending->version) - 1] = '\0';
+                        }
+                        if (reg.os_name[0]) {
+                            strncpy(pending->os_name, reg.os_name, sizeof(pending->os_name) - 1);
+                            pending->os_name[sizeof(pending->os_name) - 1] = '\0';
+                        }
+                    }
+                } else {
+                    /* 更新已知节点的真实 version 和 os_name */
+                    if (reg.version[0]) {
+                        strncpy(scan->version, reg.version, sizeof(scan->version) - 1);
+                        scan->version[sizeof(scan->version) - 1] = '\0';
+                    }
+                    if (reg.os_name[0]) {
+                        strncpy(scan->os_name, reg.os_name, sizeof(scan->os_name) - 1);
+                        scan->os_name[sizeof(scan->os_name) - 1] = '\0';
+                    }
+
+                    int peer_uses_ipv4 = (scan->sock.family == AF_INET);
+                    int register_is_ipv4 = (orig_sender->family == AF_INET);
+                    if ((peer_uses_ipv4 && register_is_ipv4) || (!peer_uses_ipv4 && !register_is_ipv4)) {
+                        n2n_sock_t *expected_sock = peer_uses_ipv4 ? &scan->sock : &scan->sock6;
+                        if (sock_equal(expected_sock, orig_sender) != 0) {
+                            *expected_sock = *orig_sender;
+                            scan->sockets[0] = *orig_sender;
+                            scan->last_seen = n2n_now();
+                            send_register(eee, orig_sender);
+                        } else {
+                            scan->last_seen = n2n_now();
+                        }
+                    }
+                }
+                PEERS_UNLOCK(eee);
+            }
+
+            send_register_ack(eee, orig_sender, &reg);
+        }
+        else if(msg_type == MSG_TYPE_REGISTER_ACK)
+        {
+            /* Peer edge is acknowledging our register request */
+            n2n_REGISTER_ACK_t ra;
+
+            decode_REGISTER_ACK( &ra, &cmn, udp_buf, &rem, &idx );
+
+            if ( ra.sock.family )
+            {
+                orig_sender = &(ra.sock);
+            }
+
+            traceEvent(TRACE_INFO, "Rx REGISTER_ACK src=%s dst=%s from peer %s (%s)",
+                       macaddr_str( mac_buf1, ra.srcMac ),
+                       macaddr_str( mac_buf2, ra.dstMac ),
+                       sock_to_cstr(sockbuf1, &sender),
+                       sock_to_cstr(sockbuf2, orig_sender) );
+
+            /* Move from pending_peers to known_peers; ignore if not in pending. */
+            PEERS_LOCK(eee);
+            if ( from_supernode ) {
+                /* REGISTER_ACK relayed via supernode: direct path NOT verified.
+                 * Do NOT move to known_peers. Keep in pending_peers so traffic uses
+                 * supernode relay. Only promote to known_peers on a direct REGISTER_ACK. */
+                struct peer_info *pscan = find_peer_by_mac(eee->pending_peers, ra.srcMac);
+                if ( pscan ) {
+                    pscan->last_seen = n2n_now(); /* keep alive in pending_peers */
+                    traceEvent(TRACE_INFO, "REGISTER_ACK via supernode for %s - direct unverified, staying in pending",
+                               macaddr_str(mac_buf1, ra.srcMac));
+                }
+            } else {
+                /* Direct REGISTER_ACK: sender is the real peer address. Direct path confirmed. */
+                set_peer_operational( eee, ra.srcMac, &sender );
+            }
+            PEERS_UNLOCK(eee);
+        }
+        else if(msg_type == n2n_probe)
+        {
+            /* Another edge sent us a direct PROBE to open NAT mapping.
+             * 1. Send PROBE_ACK via supernode so sender learns their public addr.
+             * 2. Start reverse punch only if not already in progress/done. */
+            n2n_PROBE_t probe;
+            decode_PROBE(&probe, &cmn, udp_buf, &rem, &idx);
+
+            traceEvent(TRACE_INFO, "Rx PROBE from %s at %s - sending PROBE_ACK",
+                       macaddr_str(mac_buf1, probe.srcMac), sock_to_cstr(sockbuf1, &sender));
+
+            /* Send PROBE_ACK via supernode: tell sender what addr we observed */
+            send_probe_ack(eee, probe.srcMac, &sender);
+
+            /* sender is the peer's real public address (direct UDP packet).
+             * Update pending_peers sock so subsequent REGISTERs go directly. */
+            PEERS_LOCK(eee);
+            struct peer_info *known = find_peer_by_mac(eee->known_peers, probe.srcMac);
+            if ( NULL == known ) {
+                struct peer_info *pscan = find_peer_by_mac(eee->pending_peers, probe.srcMac);
+                if ( NULL == pscan ) {
+                    try_send_register(eee, 0, probe.srcMac, &sender);
+                } else {
+                    if (sender.family == AF_INET6) {
+                        pscan->sock6 = sender;
+                    } else {
+                        pscan->sock = sender;
+                    }
+                    send_register(eee, &sender);
+                }
+            } else {
+                known->last_seen = now;
+                known->direct_seen = now;
+            }
+            PEERS_UNLOCK(eee);
+        }
+        else if(msg_type == n2n_probe_ack)
+        {
+            /* Received PROBE_ACK: we now know our real public addr
+             * as observed by the remote peer. Update that peer's sock and retry REGISTER. */
+            n2n_PROBE_ACK_t ack;
+            decode_PROBE_ACK(&ack, &cmn, udp_buf, &rem, &idx);
+
+            traceEvent(TRACE_INFO, "Rx PROBE_ACK from %s: my observed addr = %s",
+                       macaddr_str(mac_buf1, ack.dstMac), sock_to_cstr(sockbuf1, &ack.observed_addr));
+
+            /* The peer that sent PROBE_ACK is ack.dstMac; their sock is 'sender'.
+             * More importantly, we now know our own public addr. Update and retry REGISTER. */
+            PEERS_LOCK(eee);
+            /* Update last_seen in known_peers so keepalive knows peer is alive */
+            struct peer_info *kp = find_peer_by_mac(eee->known_peers, ack.dstMac);
+            if (kp) {
+                kp->last_seen = now;
+                kp->direct_seen = now;
+                kp->last_probe_sent = 0;
+                kp->keepalive_fails = 0;
+
+                /* 顺利收到心跳应答，增加成功计数，逐步翻倍延长心跳间隔 */
+                kp->keepalive_success_count++;
+                if (kp->keepalive_success_count >= 3) {
+                    if (kp->keepalive_interval < KEEPALIVE_IDLE_SECONDS) {
+                        kp->keepalive_interval = KEEPALIVE_IDLE_SECONDS;
+                    }
+                    kp->keepalive_interval = (kp->keepalive_interval * 2 > eee->keepalive_max_interval) ? eee->keepalive_max_interval : (kp->keepalive_interval * 2);
+                    kp->keepalive_success_count = 0;
+                    traceEvent(TRACE_INFO, "Keepalive interval for %s extended to %ld seconds",
+                               macaddr_str(mac_buf1, kp->mac_addr), (long)kp->keepalive_interval);
+                }
+            }
+            struct peer_info * scan = find_peer_by_mac(eee->pending_peers, ack.dstMac);
+            if ( scan && !scan->punch_failed ) {
+                /* Send REGISTER to the address that was probed (based on observed_addr family) */
+                n2n_sock_t *target_addr = (ack.observed_addr.family == AF_INET6) ? &scan->sock6 : &scan->sock;
+                if (target_addr->family != 0) {
+                    send_register(eee, target_addr);
+                    send_register(eee, &(eee->supernode));
+                    scan->register_retry_count = 1;
+                    scan->last_register_sent = now;
+                    traceEvent(TRACE_INFO, "PROBE_ACK: REGISTER sent to %s (attempt 1/3)",
+                               macaddr_str(mac_buf1, ack.dstMac));
+                }
+            }
+            PEERS_UNLOCK(eee);
+        }
+        else if(msg_type == n2n_peer_info)
+        {
+            n2n_PEER_INFO_t pi;
+            decode_PEER_INFO(&pi, &cmn, udp_buf, &rem, &idx);
+
+            int do_punch = (pi.aflags & N2N_AFLAGS_PUNCH_REQUEST) != 0;
+
+            traceEvent(TRACE_INFO, "Rx PEER_INFO for %s at %s%s",
+                       macaddr_str(mac_buf1, pi.mac),
+                       sock_to_cstr(sockbuf1, &pi.sockets[0]),
+                       do_punch ? " [PUNCH]" : "");
+
+            /* If peer is in same LAN as supernode, replace its private IP
+             * with supernode's public IP (keeping peer's port). */
+            if ((pi.aflags & N2N_AFLAGS_SAME_LAN_AS_SN) && eee->supernode.family != 0) {
+                if (pi.sockets[0].family == AF_INET) {
+                    if (eee->supernode.family == AF_INET) {
+                        memcpy(pi.sockets[0].addr.v4, eee->supernode.addr.v4, IPV4_SIZE);
+                    } else if (eee->supernode_alt.family == AF_INET) {
+                        memcpy(pi.sockets[0].addr.v4, eee->supernode_alt.addr.v4, IPV4_SIZE);
+                    }
+                    traceEvent(TRACE_INFO, "SAME_LAN_AS_SN: replaced IPv4 with SN IP %s",
+                               sock_to_cstr(sockbuf1, &pi.sockets[0]));
+                }
+            }
+
+            PEERS_LOCK(eee);
+            struct peer_info *known = find_peer_by_mac(eee->known_peers, pi.mac);
+            struct peer_info *pending = find_peer_by_mac(eee->pending_peers, pi.mac);
+
+            if (!do_punch) {
+                if (known) {
+                    int addr_changed = 0;
+                    if (known->direct_seen == 0 || (now - known->direct_seen) >= 5) {
+                        if (pi.sockets[0].family == AF_INET) {
+                            if (known->sock.family != AF_INET ||
+                                sock_equal(&known->sock, &pi.sockets[0]) != 0) {
+                                addr_changed = 1;
+                            }
+                        }
+                        if (!addr_changed && pi.sock6.family == AF_INET6) {
+                            if (known->sock6.family != AF_INET6 ||
+                                sock_equal(&known->sock6, &pi.sock6) != 0) {
+                                addr_changed = 1;
+                            }
+                        }
+                    }
+
+                    if (!addr_changed || known->last_connection_type == 1) {
+                        if (addr_changed) {
+                            if (pi.sockets[0].family == AF_INET) {
+                                known->sock = pi.sockets[0];
+                                known->sockets[0] = pi.sockets[0];
+                            }
+                            if (pi.sock6.family == AF_INET6) {
+                                known->sock6 = pi.sock6;
+                            }
+                        }
+                        if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
+                            pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
+                            known->sockets[1] = pi.sockets[1];
+                            known->num_sockets = 2;
+                        }
+                        if ((pi.aflags & N2N_AFLAGS_IPV6_SOCKET) && pi.sock6.family == AF_INET6)
+                            known->sock6 = pi.sock6;
+                        if (pi.version[0]) strncpy(known->version, pi.version, sizeof(known->version) - 1);
+                        if (pi.os_name[0]) strncpy(known->os_name, pi.os_name, sizeof(known->os_name) - 1);
+                        known->last_seen = n2n_now();
+                        PEERS_UNLOCK(eee);
+                        return;
+                    }
+
+                    struct peer_info *prev = NULL, *scan = eee->known_peers;
+                    while (scan && memcmp(scan->mac_addr, pi.mac, N2N_MAC_SIZE) != 0) {
+                        prev = scan; scan = scan->next;
+                    }
+                    if (scan) {
+                        if (prev) prev->next = scan->next;
+                        else eee->known_peers = scan->next;
+                        scan->next = eee->pending_peers;
+                        eee->pending_peers = scan;
+                        pending = scan;
+                    }
+                }
+                if (pending) {
+                    if (pi.sockets[0].family == AF_INET) {
+                        pending->sock = pi.sockets[0];
+                        pending->sockets[0] = pi.sockets[0];
+                    }
+                    if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
+                        pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
+                        pending->sockets[1] = pi.sockets[1];
+                        pending->num_sockets = 2;
+                    }
+                    if ((pi.aflags & N2N_AFLAGS_IPV6_SOCKET) && pi.sock6.family == AF_INET6)
+                        pending->sock6 = pi.sock6;
+                    if (pi.version[0]) strncpy(pending->version, pi.version, sizeof(pending->version) - 1);
+                    if (pi.os_name[0]) strncpy(pending->os_name, pi.os_name, sizeof(pending->os_name) - 1);
+                    pending->last_seen = n2n_now();
+                    PEERS_UNLOCK(eee);
+                    return;
+                }
+                pending = calloc(1, sizeof(struct peer_info));
+                if (!pending) { PEERS_UNLOCK(eee); return; }
+                memcpy(pending->mac_addr, pi.mac, N2N_MAC_SIZE);
+                pending->sock = pi.sockets[0];
+                pending->sockets[0] = pi.sockets[0];
+                pending->num_sockets = 1;
+                if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
+                    pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
+                    pending->sockets[1] = pi.sockets[1];
+                    pending->num_sockets = 2;
+                }
+                if ((pi.aflags & N2N_AFLAGS_IPV6_SOCKET) && pi.sock6.family == AF_INET6)
+                    pending->sock6 = pi.sock6;
+                if (pi.version[0]) strncpy(pending->version, pi.version, sizeof(pending->version) - 1);
+                if (pi.os_name[0]) strncpy(pending->os_name, pi.os_name, sizeof(pending->os_name) - 1);
+                pending->last_seen = n2n_now();
+                peer_list_add(&eee->pending_peers, pending);
+                PEERS_UNLOCK(eee);
+                return;
+            }
+
+            /* --- PUNCH_REQUEST: start hole punching --- */
+
+            if (known) {
+                struct peer_info *prev = NULL, *scan = eee->known_peers;
+                while (scan && memcmp(scan->mac_addr, pi.mac, N2N_MAC_SIZE) != 0) {
+                    prev = scan; scan = scan->next;
+                }
+                if (scan) {
+                    if (prev) prev->next = scan->next;
+                    else eee->known_peers = scan->next;
+                    scan->next = eee->pending_peers;
+                    eee->pending_peers = scan;
+                    pending = scan;
+                }
+            }
+
+            if (!pending) {
+                pending = calloc(1, sizeof(struct peer_info));
+                if (!pending) { PEERS_UNLOCK(eee); return; }
+                memcpy(pending->mac_addr, pi.mac, N2N_MAC_SIZE);
+                peer_list_add(&eee->pending_peers, pending);
+            }
+
+            if (pi.sockets[0].family == AF_INET6) pending->sock6 = pi.sockets[0];
+            else pending->sock = pi.sockets[0];
+            pending->sockets[0] = pi.sockets[0];
+            if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
+                pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
+                pending->sockets[1] = pi.sockets[1];
+                pending->num_sockets = 2;
+            } else {
+                pending->num_sockets = 1;
+            }
+            if ((pi.aflags & N2N_AFLAGS_IPV6_SOCKET) && pi.sock6.family == AF_INET6)
+                pending->sock6 = pi.sock6;
+            if (pi.version[0]) strncpy(pending->version, pi.version, sizeof(pending->version) - 1);
+            if (pi.os_name[0]) strncpy(pending->os_name, pi.os_name, sizeof(pending->os_name) - 1);
+            pending->last_seen = n2n_now();
+            pending->punch_start_time = 0;
+            pending->punch_failed = 0;
+            pending->register_retry_count = 0;
+            pending->psp_logged = 0;
+
+            if (pending->sock6.family == AF_INET6 && eee->udp_sock6 != -1) {
+                try_send_register(eee, 1, pi.mac, &pending->sock6);
+            } else {
+                int has_lan = (pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
+                              pi.sockets[1].family != 0 && pi.sockets[1].port != 0;
+                if (has_lan) {
+                    n2n_sock_t lan_sock = pi.sockets[1];
+                    if (lan_sock.port == 0) {
+                        lan_sock.port = pi.sockets[0].port;
+                    }
+                    traceEvent(TRACE_INFO, "Trying LAN direct candidate: %s",
+                               sock_to_cstr(sockbuf1, &lan_sock));
+                    try_send_register_lan(eee, 1, pi.mac, &pi.sockets[0], &lan_sock);
+                } else {
+                    try_send_register(eee, 1, pi.mac, &pending->sock);
+                }
+            }
+
+            PEERS_UNLOCK(eee);
+        }
+        else if(msg_type == MSG_TYPE_REGISTER_SUPER_ACK)
+        {
+            n2n_REGISTER_SUPER_ACK_t ra;
+
+            if ( eee->sn_wait || eee->sn_ack_count > 0 )
+            {
+                decode_REGISTER_SUPER_ACK( &ra, &cmn, udp_buf, &rem, &idx );
+
+                if ( ra.sock.family )
+                {
+                    orig_sender = &(ra.sock);
+                }
+
+                if ( 0 == memcmp( ra.cookie, eee->last_cookie, N2N_COOKIE_SIZE ) )
+                {
+                    eee->sn_ack_count++;
+
+                    if ( ra.num_sn > 0 )
+                    {
+                        traceEvent(TRACE_DEBUG, "Rx REGISTER_SUPER_ACK backup supernode at %s",
+                                   sock_to_cstr(sockbuf1, &(ra.sn_bak) ) );
+                    }
+
+                    /* Only do full processing on the first ACK; subsequent ACKs
+                     * (from alt address family) just refresh last_sup silently. */
+                    if ( eee->sn_ack_count == 1 ) {
+                        eee->last_sup = now;
+                        eee->sn_wait = 0;
+                        eee->sup_attempts = N2N_EDGE_SUP_ATTEMPTS;
+                        eee->consecutive_reg_failures = 0;
+                        eee->next_reg_time = 0;
+
+                        if (default_ip_assignment && ra.dev_addr.net_addr != 0) {
+                            struct in_addr addr;
+                            addr.s_addr = ra.dev_addr.net_addr;
+                            char assigned_ip_str[INET_ADDRSTRLEN];
+                            inet_ntop(AF_INET, &addr, assigned_ip_str, sizeof(assigned_ip_str));
+
+                            if (eee->device.ip_addr != addr.s_addr) {
+                                eee->device.ip_addr = addr.s_addr;
+                                eee->device.ip_prefixlen = ra.dev_addr.net_bitlen ? ra.dev_addr.net_bitlen : 24;
+                                if (set_ipaddress(&eee->device, 1) < 0)
+                                    traceEvent(TRACE_ERROR, "Failed to configure TAP interface with assigned IP");
+                                else
+                                    traceEvent(TRACE_NORMAL, "TAP interface configured with IP %s/%u",
+                                               assigned_ip_str, eee->device.ip_prefixlen);
+                            }
+                        } else if (!default_ip_assignment && ra.dev_addr.net_addr == 0) {
+                            traceEvent(TRACE_ERROR, "%s is already in use, exiting",
+                                       inet_ntoa(*(struct in_addr*)&eee->device.ip_addr));
+                            exit(1);
+                        }
+
+                        /* Set sn_caps before daemonize so the log line is visible on terminal */
+                        if (ra.sn_caps != 0) {
+                            eee->sn_ipv4_support = (ra.sn_caps & N2N_SN_CAPS_IPV4) ? 1 : 0;
+                            eee->sn_ipv6_support = (ra.sn_caps & N2N_SN_CAPS_IPV6) ? 1 : 0;
+                        } else {
+                            /* Old supernode: infer from resolved addresses */
+                            eee->sn_ipv4_support = (eee->supernode.family == AF_INET) ? 1 :
+                                                   (eee->supernode_alt.family == AF_INET ? 1 : 0);
+                            eee->sn_ipv6_support = (eee->supernode.family == AF_INET6) ? 1 :
+                                                   (eee->supernode_alt.family == AF_INET6 ? 1 : 0);
+                        }
+
+                        if (first_ok_message_shown == 0) {
+                            const char *caps_str;
+                            if (eee->sn_ipv4_support && eee->sn_ipv6_support)
+                                caps_str = "IPv4+IPv6 (dual-stack)";
+                            else if (eee->sn_ipv6_support)
+                                caps_str = "IPv6 only";
+                            else if (eee->sn_ipv4_support)
+                                caps_str = "IPv4 only";
+                            else
+                                caps_str = "unknown (old supernode)";
+                            traceEvent(TRACE_NORMAL, "Supernode support: %s", caps_str);
+                            traceEvent(TRACE_NORMAL, "[OK] edge <<< ======= %s ======= >>> supernode",
+                                       sender.family == AF_INET6 ? "IPv6" : "IPv4");
+                            first_ok_message_shown = 1;
+                        } else {
+                            traceEvent(TRACE_DEBUG, "[OK] edge <<< ======= %s ======= >>> supernode",
+                                       eee->supernode.family == AF_INET6 ? "IPv6" : "IPv4");
+                        }
+
+                        if (!initial_connection_complete && eee->daemon) {
+#ifdef N2N_HAVE_DAEMON
+                            useSyslog = 1; /* traceEvent output now goes to syslog. */
+                            prctl(PR_SET_KEEPCAPS, 1L);
+                            if ( -1 == daemon( 0, 0 ) ) {
+                                traceEvent( TRACE_ERROR, "Failed to become daemon." );
+                                exit(-5);
+                            }
+#endif
+                            initial_connection_complete = 1;
+                        }
+
+                        /* Store our own public address as seen by supernode */
+                        eee->my_public_sock = ra.sock;
+
+                        /* TODO: store sn_bak for backup supernode failover */
+                        eee->register_lifetime = ra.lifetime;
+                        eee->register_lifetime = max( eee->register_lifetime, REGISTER_SUPER_INTERVAL_MIN );
+                        eee->register_lifetime = min( eee->register_lifetime, REGISTER_SUPER_INTERVAL_MAX );
+
+                        /* Store supernode version */
+                        if (ra.version[0] != '\0') {
+                            strncpy(eee->supernode_version, ra.version, sizeof(eee->supernode_version) - 1);
+                            eee->supernode_version[sizeof(eee->supernode_version) - 1] = '\0';
+                        } else {
+                            strcpy(eee->supernode_version, "unknown (old)");
+                        }
+
+                    } else {
+                        /* Duplicate ACK from alt address family: just refresh last_sup */
+                        eee->last_sup = now;
+                        traceEvent(TRACE_DEBUG, "Rx REGISTER_SUPER_ACK (alt addr, ack#%u) - refreshing last_sup",
+                                   eee->sn_ack_count);
+                    }
+                }
+                else
+                {
+                    traceEvent( TRACE_WARNING, "Rx REGISTER_SUPER_ACK with wrong or old cookie." );
+                }
+            }
+            else
+            {
+                traceEvent( TRACE_WARNING, "Rx REGISTER_SUPER_ACK with no outstanding REGISTER_SUPER." );
+            }
+        }
+        else if(msg_type == n2n_deregister)
+        {
+            n2n_DEREGISTER_t dereg;
+            decode_DEREGISTER(&dereg, &cmn, udp_buf, &rem, &idx);
+
+            traceEvent(TRACE_INFO, "Rx DEREGISTER from %s",
+                       macaddr_str(mac_buf1, dereg.srcMac));
+
+            PEERS_LOCK(eee);
+            /* Remove from known_peers */
+            struct peer_info *prev = NULL, *scan = eee->known_peers;
+            while (scan) {
+                if (memcmp(scan->mac_addr, dereg.srcMac, N2N_MAC_SIZE) == 0) {
+                    if (prev) prev->next = scan->next;
+                    else eee->known_peers = scan->next;
+                    free(scan);
+                    break;
+                }
+                prev = scan;
+                scan = scan->next;
+            }
+            /* Remove from pending_peers too */
+            prev = NULL; scan = eee->pending_peers;
+            while (scan) {
+                if (memcmp(scan->mac_addr, dereg.srcMac, N2N_MAC_SIZE) == 0) {
+                    if (prev) prev->next = scan->next;
+                    else eee->pending_peers = scan->next;
+                    free(scan);
+                    break;
+                }
+                prev = scan;
+                scan = scan->next;
+            }
+            PEERS_UNLOCK(eee);
+        }
+        else
+        {
+            /* Not a known message type */
+            traceEvent(TRACE_WARNING, "Unable to handle packet type %d: ignored", (signed int)msg_type);
+            return;
+        }
+    } /* if (community match) */
+    else
+    {
+        traceEvent(TRACE_WARNING, "Received packet with invalid community");
+    }
+}
+
+/* ***************************************************** */
+
+static void readFromIPSocket( n2n_edge_t * eee, SOCKET fd )
+{
+#if defined(__linux__)
+    #define N2N_RECVMMSG_VLEN 16
+    static struct mmsghdr msgs[N2N_RECVMMSG_VLEN];
+    static struct iovec iovecs[N2N_RECVMMSG_VLEN];
+    static uint8_t bufs[N2N_RECVMMSG_VLEN][N2N_PKT_BUF_SIZE];
+    static struct sockaddr_in6 sender_socks[N2N_RECVMMSG_VLEN];
+    static int initialized = 0;
+
+    if (!initialized) {
+        memset(msgs, 0, sizeof(msgs));
+        for (int i = 0; i < N2N_RECVMMSG_VLEN; i++) {
+            iovecs[i].iov_base = bufs[i];
+            iovecs[i].iov_len = N2N_PKT_BUF_SIZE;
+            msgs[i].msg_hdr.msg_iov = &iovecs[i];
+            msgs[i].msg_hdr.msg_iovlen = 1;
+            msgs[i].msg_hdr.msg_name = &sender_socks[i];
+            msgs[i].msg_hdr.msg_namelen = sizeof(sender_socks[i]);
+        }
+        initialized = 1;
+    }
+
+    int retval = recvmmsg(fd, msgs, N2N_RECVMMSG_VLEN, MSG_DONTWAIT, NULL);
+    if (retval < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            traceEvent(TRACE_DEBUG, "recvmmsg failed with %s", strerror(errno));
+        }
+        return;
+    }
+
+    for (int r = 0; r < retval; r++) {
+        ssize_t recvlen = msgs[r].msg_len;
+        if (recvlen > 0) {
+            handleIPSocketPacket(eee, bufs[r], recvlen, &sender_socks[r]);
+        }
+    }
+#else
+    uint8_t             udp_buf[N2N_PKT_BUF_SIZE];
+    struct sockaddr_in6 sender_sock;
+    socklen_t           i = sizeof(sender_sock);
+    ssize_t             recvlen = recvfrom(fd, udp_buf, N2N_PKT_BUF_SIZE, 0,
+                                           (struct sockaddr*) &sender_sock, &i);
+    if ( recvlen < 0 ) {
+#ifdef _WIN32
+        int err = WSAGetLastError();
+        if (err != WSAEWOULDBLOCK) {
+            char fallback[256];
+            const char *message = n2n_win32_format_error(err, fallback, sizeof(fallback));
+            traceEvent( TRACE_DEBUG, "recvfrom failed [%d]: %s", err, message );
+        }
+#else
+        traceEvent(TRACE_DEBUG, "recvfrom failed with %s", strerror(errno) );
+#endif
+        return;
+    }
+    handleIPSocketPacket(eee, udp_buf, recvlen, &sender_sock);
+#endif
+}
+
+/* ***************************************************** */
+
+
+#ifdef _WIN32
+static DWORD tunReadThread(LPVOID lpArg )
+{
+    n2n_edge_t *eee = (n2n_edge_t*)lpArg;
+
+    while(eee->keep_running)
+    {
+        readFromTAPSocket(eee);
+    }
+
+    return 0;
+}
+
+/** Start a second thread in Windows because TUNTAP interfaces do not expose
+ *  file descriptors. */
+static void startTunReadThread(n2n_edge_t *eee)
+{
+    HANDLE hThread;
+    DWORD dwThreadId;
+
+    hThread = CreateThread(NULL,         /* security attributes */
+                           0,            /* use default stack size */
+                           (LPTHREAD_START_ROUTINE)tunReadThread, /* thread function */
+                           (void*)eee,   /* argument to thread function */
+                           0,            /* thread creation flags */
+                           &dwThreadId); /* thread id out */
+}
+#endif
+
+/* ***************************************************** */
+
+/** Build DNS query packet for TXT record.
+ *  Returns the length of the query packet.
+ */
+static int build_dns_txt_query(const char *domain, uint8_t *buf, size_t buf_size, uint16_t txn_id) {
+    if (!domain || !buf || buf_size < 256)
+        return -1;
+    /* DNS header: 12 bytes */
+    buf[0] = (txn_id >> 8) & 0xFF;  /* Transaction ID high */
+    buf[1] = txn_id & 0xFF;         /* Transaction ID low */
+    buf[2] = 0x01;  /* Flags: Recursion Desired */
+    buf[3] = 0x00;
+    buf[4] = 0x00; buf[5] = 0x01;  /* Questions: 1 */
+    buf[6] = 0x00; buf[7] = 0x00;  /* Answer RRs: 0 */
+    buf[8] = 0x00; buf[9] = 0x00;  /* Authority RRs: 0 */
+    buf[10] = 0x00; buf[11] = 0x00; /* Additional RRs: 0 */
+    /* Build domain name in DNS format (length-prefixed labels) */
+    size_t pos = 12;
+    const char *p = domain;
+    while (*p && pos < buf_size - 20) {
+        const char *dot = strchr(p, '.');
+        size_t label_len = dot ? (size_t)(dot - p) : strlen(p);
+        if (label_len > 63 || label_len == 0) return -1;
+        buf[pos++] = (uint8_t)label_len;
+        memcpy(buf + pos, p, label_len);
+        pos += label_len;
+        p = dot ? dot + 1 : p + label_len;
+        if (!dot) break;
+    }
+    buf[pos++] = 0x00;  /* End of domain name */
+    /* Query type: TXT (16) */
+    buf[pos++] = 0x00; buf[pos++] = 0x10;
+    /* Query class: IN (1) */
+    buf[pos++] = 0x00; buf[pos++] = 0x01;
+    return (int)pos;
+}
+/** Parse DNS response for TXT record.
+ *  Returns 0 on success, -1 on failure.
+ */
+static int parse_dns_txt_response(const uint8_t *buf, size_t buf_len, uint16_t txn_id,
+                                   char *txt_result, size_t result_size) {
+    if (!buf || buf_len < 12 || !txt_result)
+        return -1;
+    /* Check transaction ID */
+    if (buf[0] != ((txn_id >> 8) & 0xFF) || buf[1] != (txn_id & 0xFF))
+        return -1;
+    /* Check flags: must be a response (QR=1) and no error (RCODE=0) */
+    if (!(buf[2] & 0x80)) return -1;  /* Not a response */
+    if (buf[3] & 0x0F) return -1;      /* Error in response */
+    /* Get answer count */
+    uint16_t ancount = (buf[6] << 8) | buf[7];
+    if (ancount == 0) return -1;
+    /* Skip header (12 bytes) and question section */
+    size_t pos = 12;
+    /* Skip question name */
+    while (pos < buf_len && buf[pos] != 0) {
+        if (buf[pos] & 0xC0) { pos += 2; break; }  /* Compression pointer */
+        pos += buf[pos] + 1;
+    }
+    if (pos < buf_len && buf[pos] == 0) pos++;
+    pos += 4;  /* Skip QTYPE and QCLASS */
+    /* Parse answers */
+    for (uint16_t i = 0; i < ancount && pos < buf_len; i++) {
+        /* Skip name (may be compressed) */
+        if (buf[pos] & 0xC0) {
+            pos += 2;
+        } else {
+            while (pos < buf_len && buf[pos] != 0) {
+                pos += buf[pos] + 1;
+            }
+            if (pos < buf_len) pos++;
+        }
+        if (pos + 10 > buf_len) return -1;
+        uint16_t rtype = (buf[pos] << 8) | buf[pos+1];
+        uint16_t rdlength = (buf[pos+8] << 8) | buf[pos+9];
+        pos += 10;  /* Skip TYPE, CLASS, TTL, RDLENGTH */
+        if (rtype == 0x10) {  /* TXT record */
+            if (pos + rdlength > buf_len) return -1;
+            /* TXT RDATA: first byte is length of the text string */
+            uint8_t txt_len = buf[pos];
+            if (txt_len > 0 && txt_len < rdlength && txt_len < result_size) {
+                memcpy(txt_result, buf + pos + 1, txt_len);
+                txt_result[txt_len] = '\0';
+                return 0;
+            }
+        }
+        pos += rdlength;
+    }
+    return -1;
+}
+/** Query DNS TXT record for supernode address using raw UDP.
+ *  Returns 0 on success, -1 on failure.
+ *  On success, txt_result contains the supernode address (host:port format).
+ */
+static int query_txt_record(const char *domain, char *txt_result, size_t result_size) {
+    if (!domain || !txt_result || result_size == 0)
+        return -1;
+    traceEvent(TRACE_NORMAL, "Querying TXT record for %s", domain);
+    /* Public DNS servers to try */
+    const char *dns_servers[] = {"8.8.8.8", "119.29.29.29", "1.1.1.1", "223.5.5.5"};
+    uint8_t query_buf[256];
+    uint8_t response_buf[1024];
+    uint16_t txn_id = (uint16_t)(time(NULL) & 0xFFFF);
+    /* Build DNS query packet */
+    int query_len = build_dns_txt_query(domain, query_buf, sizeof(query_buf), txn_id);
+    if (query_len < 0) {
+        traceEvent(TRACE_WARNING, "Failed to build DNS query for %s", domain);
+        return -1;
+    }
+    /* Try each DNS server */
+    for (int i = 0; i < 4; i++) {
+        struct sockaddr_in dns_addr;
+        memset(&dns_addr, 0, sizeof(dns_addr));
+        dns_addr.sin_family = AF_INET;
+        dns_addr.sin_port = htons(53);
+        
+#ifdef _WIN32
+        dns_addr.sin_addr.s_addr = inet_addr(dns_servers[i]);
+#else
+        inet_pton(AF_INET, dns_servers[i], &dns_addr.sin_addr);
+#endif
+        /* Create UDP socket */
+        SOCKET sock = socket(AF_INET, SOCK_DGRAM, 0);
+        if (sock < 0) continue;
+        /* Set socket timeout */
+#ifdef _WIN32
+        DWORD timeout = 5000;  /* 5 seconds */
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout));
+#else
+        struct timeval tv;
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+        /* Send DNS query */
+        if (sendto(sock, (char*)query_buf, query_len, 0,
+                   (struct sockaddr*)&dns_addr, sizeof(dns_addr)) < 0) {
+            closesocket(sock);
+            continue;
+        }
+        /* Receive DNS response */
+        socklen_t addr_len = sizeof(dns_addr);
+        int resp_len = recvfrom(sock, (char*)response_buf, sizeof(response_buf), 0,
+                                 (struct sockaddr*)&dns_addr, &addr_len);
+        closesocket(sock);
+        if (resp_len > 0) {
+            /* Parse DNS response */
+            if (parse_dns_txt_response(response_buf, resp_len, txn_id, txt_result, result_size) == 0) {
+                traceEvent(TRACE_NORMAL, "TXT record found: %s", txt_result);
+                return 0;
+            }
+        }
+    }
+    traceEvent(TRACE_WARNING, "No valid TXT record found for %s", domain);
+    return -1;
+}
+
+/* ***************************************************** */
+
+/** Query DNS A or AAAA record using raw UDP.
+ *  @param domain Domain name to query
+ *  @param ip_result Buffer to store result IP address string
+ *  @param result_size Size of result buffer
+ *  @param query_ipv6 1 for AAAA (IPv6), 0 for A (IPv4)
+ *  Returns 0 on success, -1 on failure.
+ */
+static int query_dns_record(const char *domain, char *ip_result, size_t result_size, int query_ipv6) {
+    if (!domain || !ip_result || result_size < (query_ipv6 ? 40 : 16))
+        return -1;
+    
+    const char *dns_servers[] = {"8.8.8.8", "119.29.29.29", "1.1.1.1", "223.5.5.5"};
+    uint8_t query_buf[256];
+    uint8_t response_buf[1024];
+    uint16_t txn_id = (uint16_t)(time(NULL) & 0xFFFF) + query_ipv6;
+    uint16_t qtype = query_ipv6 ? 0x1C : 0x01;  /* AAAA=28, A=1 */
+    uint16_t expected_rdlen = query_ipv6 ? 16 : 4;
+    
+    /* Build DNS query */
+    query_buf[0] = (txn_id >> 8) & 0xFF;
+    query_buf[1] = txn_id & 0xFF;
+    query_buf[2] = 0x01; query_buf[3] = 0x00;
+    query_buf[4] = 0x00; query_buf[5] = 0x01;
+    query_buf[6] = 0x00; query_buf[7] = 0x00;
+    query_buf[8] = 0x00; query_buf[9] = 0x00;
+    query_buf[10] = 0x00; query_buf[11] = 0x00;
+    
+    size_t pos = 12;
+    const char *p = domain;
+    while (*p && pos < sizeof(query_buf) - 20) {
+        const char *dot = strchr(p, '.');
+        size_t label_len = dot ? (size_t)(dot - p) : strlen(p);
+        if (label_len > 63 || label_len == 0) return -1;
+        query_buf[pos++] = (uint8_t)label_len;
+        memcpy(query_buf + pos, p, label_len);
+        pos += label_len;
+        p = dot ? dot + 1 : p + label_len;
+        if (!dot) break;
+    }
+    query_buf[pos++] = 0x00;
+    query_buf[pos++] = (qtype >> 8) & 0xFF; query_buf[pos++] = qtype & 0xFF;
+    query_buf[pos++] = 0x00; query_buf[pos++] = 0x01;
+    int query_len = (int)pos;
+    
+    /* Try each DNS server */
+    for (int i = 0; i < 4; i++) {
+        struct sockaddr_in dns_addr;
+        memset(&dns_addr, 0, sizeof(dns_addr));
+        dns_addr.sin_family = AF_INET;
+        dns_addr.sin_port = htons(53);
+#ifdef _WIN32
+        dns_addr.sin_addr.s_addr = inet_addr(dns_servers[i]);
+#else
+        inet_pton(AF_INET, dns_servers[i], &dns_addr.sin_addr);
+#endif
+        
+        SOCKET sock = socket(AF_INET, SOCK_DGRAM, 0);
+        if (sock < 0) continue;
+        
+#ifdef _WIN32
+        DWORD timeout = 5000;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout));
+#else
+        struct timeval tv = {5, 0};
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+        
+        if (sendto(sock, (char*)query_buf, query_len, 0,
+                   (struct sockaddr*)&dns_addr, sizeof(dns_addr)) < 0) {
+            closesocket(sock);
+            continue;
+        }
+        
+        socklen_t addr_len = sizeof(dns_addr);
+        int resp_len = recvfrom(sock, (char*)response_buf, sizeof(response_buf), 0,
+                                 (struct sockaddr*)&dns_addr, &addr_len);
+        closesocket(sock);
+        
+        if (resp_len > 12 && 
+            response_buf[0] == ((txn_id >> 8) & 0xFF) && 
+            response_buf[1] == (txn_id & 0xFF) &&
+            (response_buf[2] & 0x80) && !(response_buf[3] & 0x0F)) {
+            
+            uint16_t ancount = (response_buf[6] << 8) | response_buf[7];
+            if (ancount == 0) continue;
+            
+            /* Skip question */
+            pos = 12;
+            while (pos < (size_t)resp_len && response_buf[pos] != 0) {
+                if ((response_buf[pos] & 0xC0) == 0xC0) { pos += 2; break; }
+                pos += response_buf[pos] + 1;
+            }
+            if (response_buf[pos] == 0) pos++;
+            pos += 4;
+            
+            /* Parse answers */
+            for (int j = 0; j < ancount && pos < (size_t)resp_len; j++) {
+                if ((response_buf[pos] & 0xC0) == 0xC0) {
+                    pos += 2;
+                } else {
+                    while (pos < (size_t)resp_len && response_buf[pos] != 0)
+                        pos += response_buf[pos] + 1;
+                    pos++;
+                }
+                
+                if (pos + 10 > (size_t)resp_len) break;
+                uint16_t rtype = (response_buf[pos] << 8) | response_buf[pos+1];
+                uint16_t rdlength = (response_buf[pos+8] << 8) | response_buf[pos+9];
+                pos += 10;
+                
+                if (rtype == qtype && rdlength == expected_rdlen && pos + rdlength <= (size_t)resp_len) {
+                    if (query_ipv6) {
+                        snprintf(ip_result, result_size, 
+                                "%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x",
+                                response_buf[pos], response_buf[pos+1], response_buf[pos+2], response_buf[pos+3],
+                                response_buf[pos+4], response_buf[pos+5], response_buf[pos+6], response_buf[pos+7],
+                                response_buf[pos+8], response_buf[pos+9], response_buf[pos+10], response_buf[pos+11],
+                                response_buf[pos+12], response_buf[pos+13], response_buf[pos+14], response_buf[pos+15]);
+                    } else {
+                        snprintf(ip_result, result_size, "%u.%u.%u.%u",
+                                response_buf[pos], response_buf[pos+1], response_buf[pos+2], response_buf[pos+3]);
+                    }
+                    return 0;
+                }
+                pos += rdlength;
+            }
+        }
+    }
+    return -1;
+}
+
+/* ***************************************************** */
+
+/** Resolve the supernode IP address.
+ *
+ *  REVISIT: This is a really bad idea. The edge will block completely while the
+ *           hostname resolution is performed. This could take 15 seconds.
+ */
+static int supernode2addr(n2n_sock_t * sn, int af, const n2n_sn_name_t addrIn) {
+    n2n_sn_name_t addr;
+    size_t len;
+    int err;
+
+    memcpy( addr, addrIn, N2N_EDGE_SN_HOST_SIZE );
+    addr[N2N_EDGE_SN_HOST_SIZE - 1] = '\0'; /* ensure null-terminated */
+    len = strlen(addr);
+
+    if ( len > 0) {
+        int ip_error = 0;
+        char *supernode_port = NULL;
+
+        if (addr[len - 1] != ']') {
+            supernode_port = strrchr(addr, ':');
+            if ( supernode_port ) {
+                sn->port = atoi(supernode_port + 1);
+                *(supernode_port) = '\0';
+            } else {
+                /* No port: query TXT record for supernode address */
+                query_txt_record(addr, addr, N2N_EDGE_SN_HOST_SIZE);
+                len = strlen(addr);
+                supernode_port = strrchr(addr, ':');
+                if (supernode_port) {
+                    sn->port = atoi(supernode_port + 1);
+                    *supernode_port = '\0';
+                } else {
+                    sn->port = SUPERNODE_PORT;
+                }
+            }
+        }
+        if (sn->port == 0)
+            sn->port = SUPERNODE_PORT;
+
+        /* try to resolve as numeric address */
+        if ( addr[0] == '[' ) {
+            /* cut leading and trailing brackets */
+            addr[strlen(addr) - 1] = '\0';
+            if ((err = inet_pton(AF_INET6, addr + 1, &sn->addr.v6)) != 1) {
+                ip_error = errno;
+            } else {
+                sn->family = AF_INET6;
+            }
+        } else {
+            if ((err = inet_pton(AF_INET, addr, &sn->addr.v4)) != 1) {
+                ip_error = errno;
+            } else {
+                sn->family = AF_INET;
+            }
+        }
+
+        /* fallback to resolving as a DNS name */
+        if (err != 1) {
+            /* For domain names, use AF_UNSPEC to get any available address (don't force address family) */
+            const struct addrinfo aihints = { 0, AF_UNSPEC, SOCK_DGRAM, 0, 0, NULL, NULL, NULL };
+            struct addrinfo * ainfo = NULL;
+
+            err = getaddrinfo( addr, NULL, &aihints, &ainfo );
+            if( 0 == err ) {
+                if (ainfo) {
+                    struct addrinfo *selected = ainfo;
+                    
+                    /* Prefer user-specified address family, otherwise prefer IPv4 for compatibility */
+                    int prefer_af = (af != AF_UNSPEC) ? af : AF_INET;
+                    for (struct addrinfo *scan = ainfo; scan; scan = scan->ai_next) {
+                        if (scan->ai_family == prefer_af) {
+                            selected = scan;
+                            break;
+                        }
+                    }
+                    
+                    if (PF_INET == selected->ai_family) {
+                        struct sockaddr_in* saddr = (struct sockaddr_in*) selected->ai_addr;
+                        memcpy( sn->addr.v4, &(saddr->sin_addr), IPV4_SIZE );
+                        sn->family = AF_INET;
+                    } else if (PF_INET6 == selected->ai_family) {
+                        struct sockaddr_in6 * saddr = (struct sockaddr_in6*) selected->ai_addr;
+                        memcpy( sn->addr.v6, &(saddr->sin6_addr), IPV6_SIZE );
+                        sn->family = AF_INET6;
+                    }
+                } else {
+                    traceEvent(TRACE_WARNING, "Failed to resolve supernode IP address for %s", addr);
+                }
+
+                freeaddrinfo(ainfo);
+                err = 0;
+            } else {
+                /* getaddrinfo failed, try public DNS: IPv4 first, then IPv6 if needed */
+                char ip_str[64];
+                int try_ipv6 = (af != AF_INET);
+                
+                if (query_dns_record(addr, ip_str, sizeof(ip_str), 0) == 0 &&
+                    inet_pton(AF_INET, ip_str, &sn->addr.v4) == 1) {
+                    sn->family = AF_INET;
+                    err = 0;
+                } else if (try_ipv6 && 
+                           query_dns_record(addr, ip_str, sizeof(ip_str), 1) == 0 &&
+                           inet_pton(AF_INET6, ip_str, &sn->addr.v6) == 1) {
+                    sn->family = AF_INET6;
+                    err = 0;
+                } else {
+                    /* Both methods failed */
+#if _WIN32
+                    traceEvent(TRACE_WARNING, "Failed to resolve supernode host %s: %ls", addr, gai_strerror(err));
+#else
+                    traceEvent(TRACE_WARNING, "Failed to resolve supernode host %s: %s", addr, gai_strerror(err));
+#endif
+                    err = -1;
+                }
+            }
+        } else {
+            err = 0;
+        }
+
+    } else {
+        traceEvent(TRACE_WARNING, "Wrong supernode parameter (-l <host:port>)");
+        err = -1;
+    }
+
+    return err;
+}
+
+/* ***************************************************** */
+
+/** Check if supernode domain resolved to a new address and re-register if changed.
+ *  
+ *  Main-thread implementation: periodically re-resolves supernode domain when idle.
+ *  Checks every 300 seconds (5 minutes) and only when no communication in last 30 seconds.
+ *  If supernode domain resolves to a different address, update and re-register.
+ *  
+ *  @return 1 if address changed and re-registered, 0 otherwise
+ */
+static int check_supernode_domain_and_update(n2n_edge_t * eee, time_t now)
+{
+    n2n_sock_t new_addr;
+    
+    /* Skip if supernode is not a domain name (re_resolve_supernode_ip == 0) */
+    if (!eee->re_resolve_supernode_ip) {
+        return 0;
+    }
+    
+    /* Check every 300 seconds (5 minutes) */
+    if (eee->last_resolve_check != 0 && (now - eee->last_resolve_check) < 300) {
+        return 0;
+    }
+    
+    /* Only resolve if edge is idle (no communication in last 30 seconds) */
+    if ((now - eee->last_p2p <= 30)) {
+        return 0;
+    }
+    if ((now - eee->last_sup <= 30)) {
+        return 0;
+    }
+    
+    eee->last_resolve_check = now;
+    
+    /* Resolve supernode domain in main thread (may block briefly) */
+    memset(&new_addr, 0, sizeof(n2n_sock_t));
+    if (supernode2addr(&new_addr, eee->sn_af, eee->sn_ip_array[eee->sn_idx]) != 0) {
+        traceEvent(TRACE_WARNING, "Failed to resolve supernode domain");
+        return 0;
+    }
+    
+    /* Check if address changed */
+    if (eee->last_resolved_supernode.family != 0 &&
+        sock_equal(&eee->last_resolved_supernode, &new_addr) != 0)
+    {
+        n2n_sock_str_t new_str;
+        sock_to_cstr(new_str, &new_addr);
+        traceEvent(TRACE_NORMAL, "Supernode address updated to %s", new_str);
+        
+        /* Update supernode address and re-register */
+        eee->supernode = new_addr;
+        eee->last_resolved_supernode = new_addr;
+        
+        /* Re-resolve alternate address for dual-stack registration */
+        {
+            int alt_af = (eee->supernode.family == AF_INET6) ? AF_INET : AF_INET6;
+            int can_resolve = (alt_af == AF_INET6) ? (eee->udp_sock6 != -1) : (eee->udp_sock != -1);
+            memset(&eee->supernode_alt, 0, sizeof(n2n_sock_t));
+            if (can_resolve) {
+                supernode2addr(&eee->supernode_alt, alt_af, eee->sn_ip_array[eee->sn_idx]);
+            }
+        }
+        
+        traceEvent(TRACE_NORMAL, "Re-registering with supernode at new address");
+        
+        /* Reset supernode connection state */
+        eee->sup_attempts = N2N_EDGE_SUP_ATTEMPTS;
+        eee->sn_wait = 0;
+        
+        send_register_super(eee, &(eee->supernode));
+        eee->last_register_req = now;
+        return 1;
+    }
+    else if (eee->last_resolved_supernode.family == 0)
+    {
+        /* First resolution - just store it */
+        eee->last_resolved_supernode = new_addr;
+    }
+    
+    return 0;
+}
+
+/* ***************************************************** */
+
+/** Find the address and IP mode for the tuntap device.
+ *
+ *  s is one of these forms:
+ *
+ *  <host> := <hostname> | A.B.C.D
+ *
+ *  <host> | static:<host> | dhcp:<host>
+ *
+ *  If the mode is present (colon required) then fill ip_mode with that value
+ *  otherwise do not change ip_mode. Fill ip_mode with everything after the
+ *  colon if it is present; or s if colon is not present.
+ *
+ *  ip_add and ip_mode are NULL terminated if modified.
+ *
+ *  return 0 on success and -1 on error
+ */
+static int scan_address( char * ip_addr, size_t addr_size,
+                         char * ip_mode, size_t mode_size,
+                         int* prefixlen,
+                         const char * s )
+{
+    int retval = -1;
+    size_t addr_end = addr_size;
+    char * p;
+
+    if ( ( NULL == s ) || ( NULL == ip_addr) )
+    {
+        return -1;
+    }
+
+    memset(ip_addr, 0, addr_size);
+
+    p = strpbrk(s, "/");
+    if ( p )
+    {
+        if (prefixlen)
+        {
+            // TODO error check 0 <= prefixlen <=32
+            *prefixlen = atoi(p+1);
+        }
+        addr_end = p - s;
+    }
+
+    p = strpbrk(s, ":");
+
+    if ( p )
+    {
+        /* colon is present */
+        if ( ip_mode )
+        {
+            size_t end=0;
+
+            memset(ip_mode, 0, mode_size);
+            end = min( p - s, (ssize_t)(mode_size - 1) ); /* ensure NULL term */
+            strncpy( ip_mode, s, end );
+            end = min( addr_end - end - 1, addr_size - 1);
+            strncpy( ip_addr, p + 1, end ); /* ensure NULL term */
+            retval = 0;
+        }
+    }
+    else
+    {
+        /* colon is not present */
+        strncpy( ip_addr, s, addr_end );
+    }
+
+    return retval;
+}
+
+/** IP6 Address for TUNTAP device
+ *
+ * s should be in the form of:
+ *
+ * aa:bb:cc:ee::01
+ *
+ * or
+ *
+ * aa:bb:cc:ee::01/48
+ *
+ * where 48 is the prefix length (netmask lenth), if not
+ * provided, the string is not changed.
+ */
+static int scan_address6( char * ip6_addr, size_t addr_size,
+                          int* ip6_prefixlen,
+                          const char * s )
+{
+    int retval = -1;
+    char * p;
+
+    if ( ( NULL == s ) || ( NULL == ip6_addr) )
+    {
+        return -1;
+    }
+
+    memset(ip6_addr, 0, addr_size);
+
+    p = strchr(s, '/');
+
+    if ( p )
+    {
+        if ( ip6_prefixlen )
+        {
+            size_t end=0;
+
+            // TODO error check 0 <= prefixlen <= 128
+            *ip6_prefixlen = atoi(p + 1);
+            end = min( p - s, (ssize_t)(addr_size - 1) );
+            strncpy( ip6_addr, s, end );
+            retval = 0;
+        }
+    }
+    else
+    {
+        strncpy( ip6_addr, s, addr_size );
+    }
+
+    return retval;
+}
+
+/** Scan argument for route and add to route list
+ */
+static int scan_route(char* optarg, struct tuntap_config* tuntap_config) {
+    char* dest = optarg;
+    char* prefix = NULL;
+    char* gateway;
+    char* p = NULL;
+
+    prefix = strchr(dest, '/');
+    if (!prefix)
+    {
+        traceEvent(TRACE_ERROR, "%s is not a valid route", optarg);
+        return 0;
+    }
+    *prefix = '\0';
+    prefix += 1;
+    gateway = strchr(prefix, ',');
+    if (!gateway)
+    {
+        *prefix = '/';
+        traceEvent(TRACE_ERROR, "%s is not a valid route", optarg);
+        return 0;
+    }
+    *gateway = '\0';
+    gateway += 1;
+
+    assert((tuntap_config->routes_count == 0) == (tuntap_config->routes == NULL));
+    if (!tuntap_config->routes)
+    {
+        tuntap_config->routes = (route*) calloc(16, sizeof(route));
+        if (!tuntap_config->routes) {
+            traceEvent(TRACE_ERROR, "Out of memory for routes");
+            return 0;
+        }
+    }
+    else if ((tuntap_config->routes_count % 16) == 15)
+    {
+        tuntap_config->routes = (route*)realloc(tuntap_config->routes,
+            ((tuntap_config->routes_count / 16 + 2) * 16) * sizeof(route));
+    }
+
+    route* r = &tuntap_config->routes[tuntap_config->routes_count];
+    if (inet_pton(AF_INET, dest, r->dest))
+    {
+        r->family = AF_INET;
+        if (!inet_pton(AF_INET, gateway, r->gateway))
+        {
+            traceEvent(TRACE_ERROR, "%s is not a valid gateway for an IPv4 network", gateway);
+            goto fail;
+        }
+        r->prefixlen = (uint8_t) strtol(prefix, &p, 10);
+        if (p == NULL || p == prefix || r->prefixlen > 32)
+        {
+            traceEvent(TRACE_ERROR, "%s is not a valid prefix length for an IPv4 network", prefix);
+            goto fail;
+        }
+    } else {
+        if (!inet_pton(AF_INET6, dest, r->dest))
+        {
+            traceEvent(TRACE_ERROR, "%s is neither a valid IPv4 or IPv6 address", dest);
+            goto fail;
+        }
+        r->family = AF_INET6;
+        if (!inet_pton(AF_INET6, gateway, r->gateway))
+        {
+            traceEvent(TRACE_ERROR, "%s is not a valid gateway for an IPv6 network", gateway);
+            goto fail;
+        }
+        r->prefixlen = (uint8_t) strtol(prefix, &p, 10);
+        if (p == NULL || p == prefix || r->prefixlen > 128)
+        {
+            traceEvent(TRACE_ERROR, "%s is not a valid prefix length for an IPv6 network", prefix);
+            goto fail;
+        }
+    }
+
+    tuntap_config->routes_count++;
+    return 1;
+fail:
+    if (tuntap_config->routes_count == 0)
+    {
+        free(tuntap_config->routes);
+        tuntap_config->routes = NULL;
+    }
+    else if ((tuntap_config->routes_count % 16) == 15)
+    {
+        tuntap_config->routes = (route*) reallocarray(tuntap_config->routes, ((tuntap_config->routes_count / 16 + 1) * 16), sizeof(route));
+    }
+    return 0;
+}
+
+static int run_loop(n2n_edge_t * eee );
+
+#define N2N_NETMASK_STR_SIZE    16 /* dotted decimal 12 numbers + 3 dots */
+#define N2N_MACNAMSIZ           18 /* AA:BB:CC:DD:EE:FF + NULL*/
+#define N2N_IF_MODE_SIZE        16 /* static | dhcp */
+
+/** Entry point to program from kernel. */
+#ifdef __OHOS__
+int n2n_edge_main(int argc, char* argv[])
+#else
+int main(int argc, char* argv[])
+#endif
+{
+    int     opt;
+    int     local_port = 0 /* any port */;
+    int     mgmt_port = N2N_EDGE_MGMT_PORT; /* 5644 by default */
+    char    mgmt_path[108];
+    char    tuntap_dev_name[N2N_IFNAMSIZ] = "n2n0";
+    char    ip_mode[N2N_IF_MODE_SIZE]="static";
+    ipstr_t ip_addr = "";
+    int     ip_prefixlen = 24;
+    ipstr_t ip6_addr = "";
+    int     ip6_prefixlen = 64;
+    int     mtu = DEFAULT_MTU;
+    int     got_s = 0;
+    struct tuntap_config tuntap_config;
+    int encrypt_mode = 4;
+    int query_port = 0;
+
+#ifndef _WIN32
+    uid_t   userid = 0;
+    gid_t   groupid = 0;
+#endif
+#ifdef HAVE_LIBCAP
+    cap_t caps, caps_original;
+    cap_value_t caps_array[] = { CAP_NET_ADMIN, CAP_SETUID, CAP_SETGID };
+    cap_flag_value_t is_flag_set;
+#endif
+
+    char    device_mac[N2N_MACNAMSIZ]="";
+    char *  encrypt_key=NULL;
+
+    n2n_edge_t eee; /* single instance for this program */
+
+#ifdef HAVE_LIBCAP
+#ifdef PR_CAP_AMBIENT
+    prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0L, 0L, 0L);
+#endif
+    caps_original = cap_get_proc();
+    caps = cap_init();
+    cap_set_flag(caps, CAP_PERMITTED, 1, caps_array, CAP_SET);
+    cap_get_flag(caps_original, CAP_SETUID, CAP_PERMITTED, &is_flag_set);
+    if (is_flag_set == CAP_SET)
+        cap_set_flag(caps, CAP_PERMITTED, 1, caps_array+1, CAP_SET);
+    cap_get_flag(caps_original, CAP_SETGID, CAP_PERMITTED, &is_flag_set);
+    if (is_flag_set == CAP_SET)
+        cap_set_flag(caps, CAP_PERMITTED, 1, caps_array+2, CAP_SET);
+    cap_set_proc(caps);
+    cap_free(caps);
+    cap_free(caps_original);
+#endif
+
+#ifndef _WIN32
+    /* Register signal handlers early so SIGTERM/SIGINT always trigger
+     * graceful shutdown and UPnP port cleanup, even during startup. */
+    signal(SIGTERM, edge_signal_handler);
+    signal(SIGINT,  edge_signal_handler);
+#endif
+
+    if (-1 == edge_init(&eee) ) {
+        traceEvent( TRACE_ERROR, "Failed in edge_init" );
+        exit(1);
+    }
+
+    if( getenv( "N2N_KEY" ))
+        encrypt_key = strdup( getenv( "N2N_KEY" ));
+
+#ifndef _WIN32
+    if ( getenv( "JOURNAL_STREAM" ) )
+        useSystemd = true;
+#else
+    /* Windows: clear default device name so any TAP adapter is accepted */
+    tuntap_dev_name[0] = '\0';
+#endif
+    memset(&tuntap_config, 0, sizeof(tuntap_config));
+
+    memset(&(eee.supernode), 0, sizeof(eee.supernode));
+    eee.supernode.family = AF_INET;
+
+/* Check if first argument is a config file (not starting with '-') */
+if (argc > 1 && argv[1][0] != '-' && access(argv[1], R_OK) == 0) {
+    char linebuffer[MAX_CMDLINE_BUFFER_LENGTH] = {0};
+    if (readConfFile(argv[1], linebuffer) < 0) {
+        traceEvent(TRACE_ERROR, "Failed to read config file: %s", argv[1]);
+        exit(1);
+    }
+
+    /* Build new argv from config file and remaining arguments */
+    char **config_argv;
+    int config_argc;
+
+    /* Parse config file into argv */
+    config_argv = buildargv(&config_argc, linebuffer);
+    if (!config_argv) {
+        traceEvent(TRACE_ERROR, "Failed to parse config file");
+        exit(1);
+    }
+
+    /* Create new argv array with program name and remaining args */
+    char **new_argv = malloc((config_argc + argc - 1) * sizeof(char*));
+    new_argv[0] = argv[0];
+
+    /* Copy config file arguments */
+    for (int i = 0; i < config_argc; i++) {
+        new_argv[i + 1] = config_argv[i];
+    }
+
+    /* Copy remaining command line arguments */
+    for (int i = 2; i < argc; i++) {
+        new_argv[config_argc + i - 1] = argv[i];
+    }
+
+    /* Update argc and argv for getopt_long */
+    argc = config_argc + argc - 1;
+    argv = new_argv;
+    optind = 1; /* Reset getopt */
+}
+
+    optarg = NULL;
+    while((opt = getopt_long(argc,
+        argv,
+        "46K:k:a:y:bc:Eu:g:m:M:d:l:p:fvhrt:R:A:S:i:Q::", long_options, NULL
+    )) != EOF) {
+        switch (opt) {
+        case '4':
+            eee.sn_af = AF_INET;
+        break;
+        case '6':
+            eee.sn_af = AF_INET6;
+        break;
+        case'K':
+            fprintf(stderr, "Error: -K (keyfile) is no longer supported. Use -k with -A3/-A4/-A5.\n");
+            exit(1);
+        case 'a': /* IP address and mode of TUNTAP interface */
+            if (optarg && strlen(optarg) > 0) {
+                scan_address(ip_addr, N2N_NETMASK_STR_SIZE,
+                             ip_mode, N2N_IF_MODE_SIZE,
+                             &ip_prefixlen, optarg );
+            } else {
+                default_ip_assignment = 1;
+                strcpy(ip_mode, "static");
+                ip_prefixlen = 24;
+            }
+            break;
+        case 'A': /* Encryption mode */
+            if (!optarg || strlen(optarg) == 0) {
+                fprintf(stderr, "Error: Invalid -A option format. Use -A4 or -A 4\n");
+                exit(1);
+            }
+            {
+                int mode_val = 0;
+                if (optarg[0] == 'A' || optarg[0] == 'a') {
+                    mode_val = atoi(optarg + 1);
+                } else {
+                    mode_val = atoi(optarg);
+                }
+                if (mode_val < 1 || mode_val > 5) {
+                    fprintf(stderr, "Error: Invalid encryption mode. Use A1-A5\n");
+                    exit(1);
+                }
+                encrypt_mode = mode_val;
+            }
+            break;
+        case 'y': /* IP address and mode of TUNTAP interface (IPv6) */
+            scan_address6(ip6_addr, INET6_ADDRSTRLEN, &ip6_prefixlen, optarg );
+            break;
+        case 'i': /* keepalive max interval */
+            eee.keepalive_max_interval = atoi(optarg);
+            if (eee.keepalive_max_interval < 5) eee.keepalive_max_interval = 5;
+            traceEvent(TRACE_NORMAL, "Keepalive: Configured max interval to %ld seconds", (long)eee.keepalive_max_interval);
+            break;
+        case 'Q':
+            if (optarg) {
+                query_port = atoi(optarg);
+            } else {
+                /* 尝试从下一个参数读取，兼容 "-Q 5664" 的空格格式 */
+                if (optind < argc && argv[optind] && isdigit((unsigned char)argv[optind][0])) {
+                    query_port = atoi(argv[optind]);
+                    optind++;
+                } else {
+                    query_port = 5664;
+                }
+            }
+            break;
+        case 'c': /* community as a string */
+            memset( eee.community_name, 0, N2N_COMMUNITY_SIZE );
+            strncpy( (char *)eee.community_name, optarg, N2N_COMMUNITY_SIZE);
+            break;
+        case 'E': /* multicast ethernet addresses accepted. */
+            eee.drop_multicast=0;
+            traceEvent(TRACE_DEBUG, "Enabling ethernet multicast traffic");
+            break;
+
+#ifndef _WIN32
+        case 'u': /* unprivileged uid */
+            userid = atoi(optarg);
+            break;
+        case 'g': /* unprivileged gid */
+            groupid = atoi(optarg);
+            break;
+#endif
+#ifdef N2N_HAVE_DAEMON
+        case 'f' : /* do not fork as daemon */
+            eee.daemon=0;
+            break;
+#endif
+
+        case 'm' : /* TUNTAP MAC address */
+            strncpy(device_mac,optarg,N2N_MACNAMSIZ);
+            break;
+        case 'M' : /* TUNTAP MTU */
+            mtu = atoi(optarg);
+            break;
+
+        case 'k': /* encrypt key */
+            traceEvent(TRACE_DEBUG, "encrypt_key = '%s'", encrypt_key);
+            encrypt_key = strdup(optarg);
+            break;
+        case 'r': /* enable packet routing across n2n endpoints */
+            eee.allow_routing = 1;
+            break;
+        case 'R': /* add a route */
+            scan_route(optarg, &tuntap_config);
+            eee.allow_routing = 1;
+            break;
+
+        case 'l': /* supernode-list */
+        {
+            if ( eee.sn_num < N2N_EDGE_NUM_SUPERNODES ) {
+                strncpy( (eee.sn_ip_array[eee.sn_num]), optarg, N2N_EDGE_SN_HOST_SIZE);
+                traceEvent(TRACE_DEBUG, "Adding supernode[%u] = %s", (unsigned int)eee.sn_num, (eee.sn_ip_array[eee.sn_num]) );
+                ++eee.sn_num;
+            } else {
+                fprintf(stderr, "Too many supernodes!\n" );
+                exit(1);
+            }
+            break;
+        }
+
+#if defined(N2N_CAN_NAME_IFACE)
+        case 'd': /* TUNTAP name */
+            strncpy(tuntap_dev_name, optarg, N2N_IFNAMSIZ);
+            break;
+#endif
+        case 'p':
+            local_port = atoi(optarg);
+            break;
+
+        case 'S':
+            if (optarg) {
+                char *colon = strrchr(optarg, ':');
+                if (colon) {
+                    eee.socks5_port = atoi(colon + 1);
+                } else {
+                    eee.socks5_port = atoi(optarg);
+                }
+                traceEvent(TRACE_NORMAL, "SOCKS5: Configured listening port to %d", eee.socks5_port);
+            }
+            break;
+
+        case 't':
+            if (optarg[0] == '/') {
+                mgmt_port = 0;
+                strncpy(mgmt_path, optarg, sizeof(mgmt_path));
+            } else
+                mgmt_port = atoi(optarg);
+            break;
+
+        case 'h': /* help */
+            help();
+            exit(0);
+
+        case 'v': /* verbose */
+            ++traceLevel;
+            break;
+
+        } /* end switch */
+    }
+
+    if (query_port > 0) {
+        query_mgmt_port(query_port);
+    }
+
+    if (eee.sn_num == 0) {
+        strcpy(eee.sn_ip_array[0], "ouno.eu.org:10084");
+        eee.sn_num = 1;
+    }
+
+    if (default_ip_assignment == 0 && strlen(ip_addr) == 0) {
+        default_ip_assignment = 1;
+        tuntap_config.delay_ip_config = 1;
+        strcpy(ip_mode, "static");
+        ip_prefixlen = 24;
+    }
+
+#ifdef HAVE_LIBCAP
+    caps = cap_init();
+    cap_set_flag(caps, CAP_PERMITTED, 3, caps_array, CAP_SET);
+    cap_set_flag(caps, CAP_EFFECTIVE, 2, caps_array + 1, CAP_SET);
+    cap_set_proc(caps);
+    cap_free(caps);
+    prctl(PR_SET_KEEPCAPS, 1L);
+    if ((userid != 0) || (groupid != 0)) {
+        setregid(groupid, groupid);
+        setreuid(userid, userid);
+    }
+    prctl(PR_SET_KEEPCAPS, 0L);
+    caps = cap_init();
+    cap_set_flag(caps, CAP_PERMITTED, 1, caps_array, CAP_SET);
+    cap_set_proc(caps);
+    cap_free(caps);
+#endif
+
+    srand((unsigned int) time(NULL));
+
+    if(!(
+#if N2N_CAN_NAME_IFACE && !defined(_WIN32)
+        (tuntap_dev_name[0] != 0) &&
+#endif
+        (eee.community_name[0] != 0))) {
+        help();
+        exit(1);
+    }
+
+    traceEvent(TRACE_NORMAL, "Starting edge %s", n2n_sw_version);
+
+    for (int i = 0; i < eee.sn_num; ++i) {
+        if (strcmp(eee.sn_ip_array[i], "ouno.eu.org:10084") == 0) continue;
+        traceEvent(TRACE_NORMAL, "Supernode %u => %s", i, (eee.sn_ip_array[i]));
+    }
+
+    while (supernode2addr(&(eee.supernode), eee.sn_af, eee.sn_ip_array[eee.sn_idx]) != 0) {
+        if (!g_edge_running) break;
+        traceEvent(TRACE_WARNING, "Failed to resolve supernode, retrying in 5 seconds...");
+#ifdef _WIN32
+        Sleep(5000);
+#else
+        sleep(5);
+#endif
+    }
+
+    memset(&eee.supernode_alt, 0, sizeof(n2n_sock_t));
+
+    /* Check if supernode is domain name, enable periodic re-resolution */
+    {
+        char *sn_host = eee.sn_ip_array[eee.sn_idx];
+        struct in_addr ipv4_addr;
+        struct in6_addr ipv6_addr;
+        if (inet_pton(AF_INET, sn_host, &ipv4_addr) != 1 &&
+            inet_pton(AF_INET6, sn_host, &ipv6_addr) != 1) {
+            eee.re_resolve_supernode_ip = 1;
+            traceEvent(TRACE_INFO, "Supernode '%s' is a domain name, enabling periodic resolution", sn_host);
+        }
+    }
+
+    if (NULL == encrypt_key) {
+        traceEvent(TRACE_DEBUG, "Encryption is disabled in edge.");
+        eee.null_transop = 1;
+    }
+
+    if ( 0 == strcmp( "dhcp", ip_mode ) ) {
+        traceEvent(TRACE_NORMAL, "Dynamic IP address assignment enabled.");
+        eee.dyn_ip_mode = 1;
+    }
+
+    tuntap_config.if_name = tuntap_dev_name;
+    tuntap_config.community_name = (const char*)eee.community_name;
+    if (device_mac[0] != '\0') {
+        if (6 != sscanf(device_mac, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
+            &tuntap_config.device_mac[0], &tuntap_config.device_mac[1],
+            &tuntap_config.device_mac[2], &tuntap_config.device_mac[3],
+            &tuntap_config.device_mac[4], &tuntap_config.device_mac[5])) {
+            traceEvent(TRACE_ERROR, "not valid mac address: %s", device_mac);
+        }
+        if (1 == (tuntap_config.device_mac[0] % 2)) {
+            traceEvent(TRACE_ERROR, "not a valid singlecast mac address: %s", device_mac);
+        }
+    }
+    tuntap_config.mtu = mtu;
+    tuntap_config.dyn_ip4 = eee.dyn_ip_mode;
+    if (strlen(ip_addr) > 0) inet_pton(AF_INET, ip_addr, &tuntap_config.ip_addr);
+    tuntap_config.ip_prefixlen = ip_prefixlen;
+    if (ip6_addr[0] != '\0') {
+        if (inet_pton(AF_INET6, ip6_addr, &tuntap_config.ip6_addr) != 1)
+            traceEvent(TRACE_ERROR, "invalid ipv6 address: %s", ip6_addr);
+        tuntap_config.ip6_prefixlen = ip6_prefixlen;
+    } else {
+        tuntap_config.ip6_prefixlen = 0;
+    }
+
+#if defined(HAVE_LIBCAP)
+    /* set effective capabilitiy NET_ADMIN */
+    caps = cap_init();
+    cap_set_flag(caps, CAP_EFFECTIVE, 1, caps_array, CAP_SET);
+    cap_set_flag(caps, CAP_PERMITTED, 1, caps_array, CAP_SET);
+    cap_set_proc(caps);
+    cap_free(caps);
+#elif !defined(_WIN32) && !defined(__OHOS__)
+    /* If running suid root then we need to setuid before using the force. */
+    if (setuid(0) != 0) {
+        traceEvent(TRACE_WARNING, "setuid failed");
+    }
+    /* setgid( 0 ); */
+#endif
+
+    if(tuntap_open(&(eee.device), &tuntap_config) < 0)
+        return(-1);
+
+#if defined(HAVE_LIBCAP)
+    caps = cap_init();
+    cap_set_proc(caps);
+    cap_free(caps);
+#elif !defined(_WIN32) && !defined(__OHOS__)
+    if ((userid != 0) || (groupid != 0)) {
+        traceEvent(TRACE_NORMAL, "Interface up. Dropping privileges to uid=%d, gid=%d",
+                   (signed int)userid, (signed int)groupid);
+        if (setregid(groupid, groupid) != 0) traceEvent(TRACE_WARNING, "setregid failed");
+        if (setreuid(userid, userid) != 0) traceEvent(TRACE_WARNING, "setreuid failed");
+    }
+#endif
+
+    if(local_port > 0)
+        traceEvent(TRACE_NORMAL, "Binding to local port %d", (signed int)local_port);
+
+    if (setup_encryption(&eee, encrypt_mode, encrypt_key) < 0)
+        return -1;
+
+    if (setup_sockets(&eee, local_port) < 0)
+        return -1;
+
+    /* Resolve alternate supernode address for dual-stack registration */
+    if (eee.supernode_alt.family == 0) {
+        char *sn_host = eee.sn_ip_array[eee.sn_idx];
+        int alt_af = (eee.supernode.family == AF_INET6) ? AF_INET : AF_INET6;
+        int can_resolve = (alt_af == AF_INET6) ? (eee.udp_sock6 != -1) : (eee.udp_sock != -1);
+
+        if (can_resolve && supernode2addr(&eee.supernode_alt, alt_af, sn_host) == 0) {
+            n2n_sock_str_t sockbuf_alt;
+            traceEvent(TRACE_INFO, "Supernode alt address resolved: %s",
+                       sock_to_cstr(sockbuf_alt, &eee.supernode_alt));
+        }
+    }
+
+    if (setup_mgmt_socket(&eee, mgmt_port, mgmt_path) < 0)
+        return -1;
+
+    traceEvent(TRACE_NORMAL, "Edge started");
+
+#ifdef __OHOS__
+    g_edge_running = 1;
+    n2n_ohos_report_state("running", "edge 已启动");
+#endif
+    setup_upnp(&eee, local_port);
+    set_localip(&eee);
+    update_supernode_reg(&eee, n2n_now());
+
+    return run_loop(&eee);
+}
+
+static int run_loop(n2n_edge_t * eee )
+{
+    int   keep_running=1;
+    size_t numPurged;
+    time_t lastIfaceCheck=0;
+    time_t lastTransop=0;
+    time_t lastUpnpRenew=0;
+    time_t last_garp=0;
+    int   retval = 0;
+
+#ifdef _WIN32
+    startTunReadThread(eee);
+#endif
+
+    /* Main loop
+     *
+     * select() is used to wait for input on either the TAP fd or the UDP/TCP
+     * socket. When input is present the data is read and processed by either
+     * readFromIPSocket() or readFromTAPSocket()
+     */
+
+    while(keep_running && g_edge_running)
+    {
+        int rc, max_sock = 0;
+        fd_set socket_mask;
+        struct timeval wait_time;
+        time_t nowTime;
+
+        FD_ZERO(&socket_mask);
+        FD_SET(eee->udp_sock, &socket_mask);
+        max_sock = (int) eee->udp_sock;
+        if (eee->udp_sock6 != -1) {
+            FD_SET(eee->udp_sock6, &socket_mask);
+            max_sock = max(max_sock, (int) eee->udp_sock6);
+        }
+        if (eee->mgmt_sock != -1) {
+            FD_SET(eee->mgmt_sock, &socket_mask);
+            max_sock = max(max_sock, (int) eee->mgmt_sock);
+        }
+#ifndef _WIN32
+        FD_SET(eee->device.fd, &socket_mask);
+        max_sock = max( (int) max_sock, (int) eee->device.fd );
+#endif
+#ifdef __OHOS__
+        {
+            int wake_fd = n2n_ohos_get_wake_fd();
+            if (wake_fd >= 0) {
+                FD_SET(wake_fd, &socket_mask);
+                max_sock = max(max_sock, wake_fd);
+            }
+        }
+#endif
+
+        wait_time.tv_sec = SOCKET_TIMEOUT_INTERVAL_SECS; wait_time.tv_usec = 0;
+
+        rc = select(max_sock+1, &socket_mask, NULL, NULL, &wait_time);
+        nowTime=n2n_now();
+
+        /* Handle signal interruption */
+        if (rc < 0) {
+#ifdef _WIN32
+            if (WSAGetLastError() == WSAEINTR) {
+                continue;
+            }
+#else
+            if (errno == EINTR) {
+                continue;
+            }
+#endif
+            traceEvent(TRACE_ERROR, "select() failed: %s", strerror(errno));
+            if (errno == EBADF || errno == ENOMEM) {
+                retval = -1;
+                goto cleanup;
+            }
+            continue;
+        }
+
+        /* Make sure ciphers are updated before the packet is treated. */
+        if ( ( nowTime - lastTransop ) > TRANSOP_TICK_INTERVAL )
+        {
+            lastTransop = nowTime;
+            n2n_tick_transop( eee, nowTime );
+        }
+
+        if(rc > 0)
+        {
+            /* Any or all of the FDs could have input; check them all. */
+            if(FD_ISSET(eee->udp_sock, &socket_mask))
+            {
+                readFromIPSocket(eee, eee->udp_sock);
+            }
+
+            if(eee->udp_sock6 != -1 && FD_ISSET(eee->udp_sock6, &socket_mask))
+            {
+                readFromIPSocket(eee, eee->udp_sock6);
+            }
+
+            if(eee->mgmt_sock != -1 && FD_ISSET(eee->mgmt_sock, &socket_mask))
+            {
+                readFromMgmtSocket(eee, &keep_running);
+            }
+
+#ifndef _WIN32
+            if(FD_ISSET(eee->device.fd, &socket_mask))
+            {
+                /* Read an ethernet frame from the TAP socket. Write on the IP
+                 * socket. */
+                readFromTAPSocket(eee);
+            }
+#endif
+        }
+
+        /* Finished processing select data. */
+
+        update_supernode_reg(eee, nowTime);
+
+#ifndef N2N_NO_SOCKS5
+        if (eee->socks5_port > 0 && !eee->socks5_started) {
+            static time_t last_log_time = 0;
+            if (nowTime - last_log_time >= 5) {
+                struct in_addr addr;
+                addr.s_addr = eee->device.ip_addr;
+                traceEvent(TRACE_NORMAL, "[SOCKS5 Diagnostics] port=%d, virtual_ip=%s, sn_ack_count=%d",
+                           eee->socks5_port, inet_ntoa(addr), (int)eee->sn_ack_count);
+                last_log_time = nowTime;
+            }
+
+            // 在 DHCP 动态 IP 模式下且尚未获取到 IP 时，每隔 2 秒主动获取一次最新网卡 IP
+            if (eee->dyn_ip_mode && eee->device.ip_addr == 0) {
+                static time_t last_dhcp_check = 0;
+                if (nowTime - last_dhcp_check >= 2) {
+                    tuntap_get_address(&(eee->device));
+                    last_dhcp_check = nowTime;
+                }
+            }
+
+            if (eee->device.ip_addr != 0 && eee->sn_ack_count > 0) {
+                static time_t last_start_attempt = 0;
+                if (nowTime - last_start_attempt >= 3) {
+                    last_start_attempt = nowTime;
+                    if (start_socks5(eee->device.ip_addr, eee->socks5_port) == 0) {
+                        eee->socks5_started = 1;
+                    }
+                }
+            }
+        }
+#endif
+
+        if (eee->device.ip_addr != 0 && eee->sn_ack_count > 0 && !eee->subnet_scanned) {
+            scan_subnet_arp(eee);
+            eee->subnet_scanned = 1;
+        }
+        if (eee->device.ip_addr != 0 && eee->sn_ack_count > 0) {
+            if (nowTime - last_garp >= 60) {
+                send_gratuitous_arp(eee);
+                last_garp = nowTime;
+            }
+        }
+        PEERS_LOCK(eee);
+        check_punch_timeouts(eee, nowTime);
+        PEERS_UNLOCK(eee);
+        
+        /* Periodically check if supernode domain resolved to a new address */
+        check_supernode_domain_and_update(eee, nowTime);
+
+        PEERS_LOCK(eee);
+        check_keepalive(eee, nowTime);
+        numPurged =  purge_expired_registrations( &(eee->known_peers) );
+        numPurged += purge_expired_registrations( &(eee->pending_peers) );
+        PEERS_UNLOCK(eee);
+        if ( numPurged > 0 )
+        {
+            traceEvent( TRACE_INFO, "Peer removed: pending=%u, operational=%u",
+                        (unsigned int)peer_list_size( eee->pending_peers ),
+                        (unsigned int)peer_list_size( eee->known_peers ) );
+        }
+
+        if ( eee->dyn_ip_mode &&
+             (( nowTime - lastIfaceCheck ) > IFACE_UPDATE_INTERVAL ) )
+        {
+            traceEvent(TRACE_NORMAL, "Re-checking dynamic IP address.");
+            tuntap_get_address( &(eee->device) );
+            lastIfaceCheck = nowTime;
+        }
+
+#ifndef N2N_NO_UPNP
+        /* Renew UPnP/NAT-PMP lease before it expires */
+        if (eee->upnp_mapped_port != 0 &&
+            (nowTime - lastUpnpRenew) > UPNP_RENEW_THRESHOLD)
+        {
+            /* Determine actual local port from socket */
+            uint16_t local_port = eee->upnp_mapped_port;
+            struct sockaddr_in bound;
+            socklen_t blen = sizeof(bound);
+            if (getsockname(eee->udp_sock, (struct sockaddr*)&bound, &blen) == 0)
+                local_port = ntohs(bound.sin_port);
+
+            if (upnp_renew_port(local_port, eee->upnp_mapped_port) == UPNP_OK) {
+                traceEvent(TRACE_INFO, "Upnp: lease renewed for port %u",
+                           (unsigned)eee->upnp_mapped_port);
+            } else {
+                traceEvent(TRACE_WARNING,
+                           "Upnp: lease renewal failed for port %u",
+                           (unsigned)eee->upnp_mapped_port);
+            }
+            lastUpnpRenew = nowTime;
+        }
+#endif
+
+    } /* while */
+
+cleanup:
+#ifdef _WIN32
+    eee->keep_running = 0;
+#endif
+
+    send_deregister( eee, &(eee->supernode));
+    if (eee->supernode_alt.family != 0) {
+        send_deregister( eee, &(eee->supernode_alt));
+    }
+
+    /* Notify all known peers */
+    {
+        struct peer_info *p = eee->known_peers;
+        while (p) {
+            if (p->sock.family != 0)  send_deregister(eee, &(p->sock));
+            if (p->sock6.family != 0) send_deregister(eee, &(p->sock6));
+            p = p->next;
+        }
+    }
+
+    if (eee->udp_sock != -1) {
+        closesocket(eee->udp_sock);
+        eee->udp_sock = -1;
+    }
+
+    tuntap_close(&(eee->device));
+
+    edge_deinit( eee );
+
+    return retval;
+}

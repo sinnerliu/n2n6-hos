@@ -1,0 +1,44 @@
+name: 构建鸿蒙 HAP
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-hap:
+    name: 编译打包 HAP (ubuntu-latest)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Linux 打包依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev jq
+
+      - name: 安装 HarmonyOS Command Line Tools
+        uses: ErBWs/setup-ohos@v2
+        with:
+          cache: true
+
+      - name: 安装 ohpm 依赖
+        run: |
+          ohpm config set registry https://ohpm.openharmony.cn/ohpm/
+          ohpm install --all
+
+      - name: 执行 hvigorw 打包 HAP
+        run: |
+          hvigorw clean --no-daemon
+          hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon
+
+      - name: 上传未签名 HAP 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: n2n6-hos-unsigned-hap
+          path: '**/build/default/outputs/**/*.hap'
+          if-no-files-found: error
