@@ -24,16 +24,6 @@ export const EVENT_VPN_PEERS = 'com.sinnerliu.n2n6hos.VPN_PEERS';
 export const EVENT_VPN_QUERY_PEERS = 'com.sinnerliu.n2n6hos.VPN_QUERY_PEERS';
 export const EVENT_UI_VISIBILITY = 'com.sinnerliu.n2n6hos.UI_VISIBILITY';
 
-function formatRate(bytesPerSec: number): string {
-  if (bytesPerSec < 1024) {
-    return `${Math.round(bytesPerSec)} B/s`;
-  }
-  if (bytesPerSec < 1024 * 1024) {
-    return `${(bytesPerSec / 1024).toFixed(1)} KB/s`;
-  }
-  return `${(bytesPerSec / (1024 * 1024)).toFixed(2)} MB/s`;
-}
-
 export default class N2nVpnExtAbility extends VpnExtensionAbility {
   private vpnConn: vpnExtension.VpnConnection | null = null;
   private tunFd: number = -1;
@@ -197,7 +187,6 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
         } else {
           // 后台/息屏时停掉高频定时器与广播，仅保留底层隧道与静态常驻通知
           this.stopStatsLoop();
-          this.publishStaticRunningNotification();
         }
       });
     });
@@ -212,26 +201,7 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
         notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
         normal: {
           title: `n2n6 运行中 · ${this.currentProfileName}`,
-          text: '后台保活运行中',
-          additionalText: this.currentVirtualIp
-        }
-      }
-    };
-    notificationManager.publish(req).catch((err: BusinessError) => {
-      hilog.warn(DOMAIN, TAG, '更新后台静态通知失败: %{public}d', err.code);
-    });
-  }
-
-  private publishRunningNotification(txSpeed: number, rxSpeed: number): void {
-    const req: notificationManager.NotificationRequest = {
-      id: NOTIFY_ID,
-      notificationSlotType: notificationManager.SlotType.CONTENT_INFORMATION,
-      isOngoing: true,
-      content: {
-        notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
-        normal: {
-          title: `n2n6 运行中 · ${this.currentProfileName}`,
-          text: `↑ ${formatRate(txSpeed)}   ↓ ${formatRate(rxSpeed)}`,
+          text: 'VPN 隧道已连接',
           additionalText: this.currentVirtualIp
         }
       }
@@ -259,11 +229,8 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
     this.tickCount = 0;
 
     if (!this.isUiVisible) {
-      this.publishStaticRunningNotification();
       return;
     }
-
-    this.publishRunningNotification(0, 0);
 
     this.statsTimer = setInterval(() => {
       const now = Date.now();
@@ -280,9 +247,8 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
 
       this.emitStats(txSpeed, rxSpeed, s.txBytes, s.rxBytes, uptimeSec);
 
-      // 每 3 秒更新一次通知栏和设备列表，兼顾保活提示与省电
+      // 每 3 秒更新一次设备列表（通知栏保持静态不刷新）
       if (this.tickCount % 3 === 0) {
-        this.publishRunningNotification(txSpeed, rxSpeed);
         this.emitPeersFromMgmt();
       }
     }, 1000);
@@ -418,6 +384,7 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
             this.emitState(state, detail);
             if (state === 'running') {
               this.isVpnRunning = true;
+              this.publishStaticRunningNotification();
               this.startStatsLoop(true);
             } else if (state === 'stopped' || state === 'error') {
               this.isVpnRunning = false;
