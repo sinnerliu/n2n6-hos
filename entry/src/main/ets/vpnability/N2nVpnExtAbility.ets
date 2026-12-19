@@ -7,6 +7,8 @@ import {
   N2nProfile,
   DEFAULT_PROFILE,
   buildRoutesFromProfile,
+  formatIpv4Cidr,
+  normalizeProfile,
   splitCidr
 } from '../model/N2nProfile';
 
@@ -26,7 +28,7 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
     let profile: N2nProfile = DEFAULT_PROFILE;
     if (profileJson) {
       try {
-        profile = JSON.parse(profileJson) as N2nProfile;
+        profile = normalizeProfile(JSON.parse(profileJson) as Partial<N2nProfile>);
       } catch (e) {
         hilog.error(DOMAIN, TAG, '解析配置失败，使用默认配置');
       }
@@ -61,8 +63,9 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
   private startVpn(profile: N2nProfile): void {
     this.vpnConn = vpnExtension.createVpnConnection(this.context);
 
+    const ipv4Cidr = formatIpv4Cidr(profile);
     const addresses: vpnExtension.LinkAddress[] = [];
-    const v4 = splitCidr(profile.ipv4);
+    const v4 = splitCidr(ipv4Cidr);
     if (v4) {
       addresses.push({
         address: { address: v4[0], family: 1 },
@@ -98,10 +101,22 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
       return info;
     });
 
+    const dnsList: string[] = [];
+    if (profile.dnsServer.trim().length > 0) {
+      const rawDns = profile.dnsServer.split(/[,，\s]+/);
+      for (let i = 0; i < rawDns.length; i++) {
+        const d = rawDns[i].trim();
+        if (d.length > 0) {
+          dnsList.push(d);
+        }
+      }
+    }
+
     const config: vpnExtension.VpnConfig = {
       addresses: addresses,
       routes: routes,
-      mtu: profile.mtu > 0 ? profile.mtu : 1380
+      dnsAddresses: dnsList.length > 0 ? dnsList : undefined,
+      mtu: profile.mtu > 0 ? profile.mtu : 1290
     };
 
     this.emitState('starting', '正在创建虚拟网卡...');
@@ -115,10 +130,15 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
           key: profile.key,
           cipher: profile.cipher,
           supernode: profile.supernode,
-          ipv4: profile.ipv4,
+          supernode2: profile.supernode2,
+          ipv4: ipv4Cidr,
           ipv6: profile.ipv6,
           defaultGateway: profile.defaultGateway,
           defaultGateway6: profile.defaultGateway6,
+          mac: profile.mac,
+          ipFamily: profile.ipFamily,
+          localPort: profile.localPort,
+          traceLevel: profile.traceLevel,
           mtu: profile.mtu,
           enableMulticast: profile.enableMulticast,
           enableCompress: profile.enableCompress,

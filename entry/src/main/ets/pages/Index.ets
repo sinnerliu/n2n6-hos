@@ -1,16 +1,27 @@
 import { vpnExtension } from '@kit.NetworkKit';
 import { common, Want } from '@kit.AbilityKit';
-import { commonEventManager, BusinessError } from '@kit.BasicServicesKit';
+import { commonEventManager, pasteboard, BusinessError } from '@kit.BasicServicesKit';
 import {
   N2nProfile,
   CIPHER_OPTIONS,
+  TRACE_LEVEL_OPTIONS,
   DEFAULT_PROFILE,
   cloneProfile,
   createEmptyProfile,
-  getCipherOption
+  formatIpv4Cidr,
+  getCipherOption,
+  getTraceLevelLabel
 } from '../model/N2nProfile';
 import { loadProfiles, saveProfiles } from '../model/ProfileStore';
 import { EVENT_VPN_STATE, EVENT_VPN_LOG } from '../vpnability/N2nVpnExtAbility';
+
+const OHOS_BLUE = '#0A59F7';
+const OHOS_BLUE_SOFT = '#E5EEFF';
+const OHOS_BG = '#F1F3F5';
+const OHOS_CARD = '#FFFFFF';
+const OHOS_DANGER = '#E84026';
+const OHOS_TEXT_PRIMARY = '#182431';
+const OHOS_TEXT_SECONDARY = '#667085';
 
 @Entry
 @Component
@@ -21,29 +32,40 @@ struct Index {
   @State profiles: N2nProfile[] = [cloneProfile(DEFAULT_PROFILE)];
   @State activeProfileId: string = DEFAULT_PROFILE.id;
 
-  // 编辑态状态
+  // 编辑态
   @State isEditing: boolean = false;
   @State isCreating: boolean = false;
+  @State showMoreSettings: boolean = false;
   @State editId: string = '';
   @State editName: string = '';
+  @State editSupernode: string = '';
+  @State editSupernode2: string = '';
   @State editCommunity: string = '';
   @State editKey: string = '';
-  @State editCipherIndex: number = 0;
-  @State editSupernode: string = '';
   @State editIpv4: string = '';
+  @State editNetmask: string = '255.255.255.0';
+  @State editCipherIndex: number = 0;
+  @State editMtuStr: string = '1290';
   @State editIpv6: string = '';
+  @State editIpFamily: number = 0; // 0 自动 / 4 IPv4 / 6 IPv6
+  @State editLocalPortStr: string = '0';
   @State editDefaultGateway: string = '';
   @State editDefaultGateway6: string = '';
+  @State editDnsServer: string = '';
+  @State editMac: string = '';
   @State editEnableDefaultRoute: boolean = false;
   @State editCustomRoutes: string = '';
-  @State editMtuStr: string = '1380';
+  @State editEnableRouting: boolean = true;
+  @State editEnableMulticast: boolean = false;
+  @State editTraceLevelIndex: number = 2;
   @State editTip: string = '';
 
-  // VPN 运行状态与日志
+  // 运行状态与日志
   @State statusText: string = '未连接';
-  @State statusDetail: string = '';
+  @State statusDetail: string = '点击上方按钮启动 n2n6 隧道';
   @State isConnected: boolean = false;
   @State logs: string[] = [];
+  @State copyTip: string = '';
 
   private stateSubscriber: commonEventManager.CommonEventSubscriber | null = null;
   private logSubscriber: commonEventManager.CommonEventSubscriber | null = null;
@@ -94,6 +116,15 @@ struct Index {
     return 0;
   }
 
+  private getTraceIndex(level: number): number {
+    for (let i = 0; i < TRACE_LEVEL_OPTIONS.length; i++) {
+      if (TRACE_LEVEL_OPTIONS[i].value === level) {
+        return i;
+      }
+    }
+    return 2;
+  }
+
   private subscribeEvents(): void {
     commonEventManager.createSubscriber({ events: [EVENT_VPN_STATE] }, (err: BusinessError, sub) => {
       if (err || !sub) {
@@ -128,7 +159,7 @@ struct Index {
         const msg = data.parameters?.['msg'] as string | undefined;
         if (msg) {
           this.logs.unshift(msg);
-          if (this.logs.length > 100) {
+          if (this.logs.length > 150) {
             this.logs.pop();
           }
         }
@@ -139,19 +170,29 @@ struct Index {
   private openEditor(profile: N2nProfile | null): void {
     const target = profile ? cloneProfile(profile) : createEmptyProfile(this.profiles.length + 1);
     this.isCreating = profile === null;
+    this.showMoreSettings = false;
     this.editId = target.id;
     this.editName = target.name;
+    this.editSupernode = target.supernode;
+    this.editSupernode2 = target.supernode2;
     this.editCommunity = target.community;
     this.editKey = target.key;
-    this.editCipherIndex = this.getCipherIndex(target.cipher);
-    this.editSupernode = target.supernode;
     this.editIpv4 = target.ipv4;
+    this.editNetmask = target.netmask;
+    this.editCipherIndex = this.getCipherIndex(target.cipher);
+    this.editMtuStr = `${target.mtu}`;
     this.editIpv6 = target.ipv6;
+    this.editIpFamily = target.ipFamily;
+    this.editLocalPortStr = `${target.localPort}`;
     this.editDefaultGateway = target.defaultGateway;
     this.editDefaultGateway6 = target.defaultGateway6;
+    this.editDnsServer = target.dnsServer;
+    this.editMac = target.mac;
     this.editEnableDefaultRoute = target.enableDefaultRoute;
     this.editCustomRoutes = target.customRoutes;
-    this.editMtuStr = `${target.mtu}`;
+    this.editEnableRouting = target.enableRouting;
+    this.editEnableMulticast = target.enableMulticast;
+    this.editTraceLevelIndex = this.getTraceIndex(target.traceLevel);
     this.editTip = '';
     this.isEditing = true;
   }
@@ -162,6 +203,7 @@ struct Index {
     const community = this.editCommunity.trim();
     const cipherOpt = CIPHER_OPTIONS[this.editCipherIndex];
     const mtuVal = Number.parseInt(this.editMtuStr, 10);
+    const localPortVal = Number.parseInt(this.editLocalPortStr, 10);
 
     if (!name) {
       this.editTip = '请填写配置名称';
@@ -172,7 +214,7 @@ struct Index {
       return;
     }
     if (!community) {
-      this.editTip = '请填写社区名称';
+      this.editTip = '请填写组名 (community)';
       return;
     }
     if (cipherOpt.requireKey && this.editKey.length === 0) {
@@ -187,16 +229,23 @@ struct Index {
       key: this.editKey,
       cipher: cipherOpt.value,
       supernode: supernode,
+      supernode2: this.editSupernode2.trim(),
       ipv4: this.editIpv4.trim(),
+      netmask: this.editNetmask.trim() || '255.255.255.0',
       ipv6: this.editIpv6.trim(),
       defaultGateway: this.editDefaultGateway.trim(),
       defaultGateway6: this.editDefaultGateway6.trim(),
+      dnsServer: this.editDnsServer.trim(),
+      mac: this.editMac.trim(),
+      ipFamily: this.editIpFamily,
+      localPort: Number.isNaN(localPortVal) || localPortVal < 0 ? 0 : localPortVal,
+      traceLevel: TRACE_LEVEL_OPTIONS[this.editTraceLevelIndex].value,
       enableDefaultRoute: this.editEnableDefaultRoute,
       customRoutes: this.editCustomRoutes,
-      mtu: Number.isNaN(mtuVal) || mtuVal <= 0 ? 1380 : mtuVal,
-      enableMulticast: false,
+      mtu: Number.isNaN(mtuVal) || mtuVal <= 0 ? 1290 : mtuVal,
+      enableMulticast: this.editEnableMulticast,
       enableCompress: false,
-      enableRouting: false
+      enableRouting: this.editEnableRouting
     };
 
     if (this.isCreating) {
@@ -232,6 +281,23 @@ struct Index {
     this.persistProfiles();
   }
 
+  private copyLogs(): void {
+    if (this.logs.length === 0) {
+      return;
+    }
+    try {
+      const text = this.logs.slice().reverse().join('\n');
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      pasteboard.getSystemPasteboard().setData(data);
+      this.copyTip = '已复制';
+      setTimeout(() => {
+        this.copyTip = '';
+      }, 1500);
+    } catch (_err) {
+      this.copyTip = '复制失败';
+    }
+  }
+
   private toggleVpn(): void {
     const active = this.getActiveProfile();
     const cipherOpt = getCipherOption(active.cipher);
@@ -255,18 +321,18 @@ struct Index {
         this.statusDetail = `${cipherOpt.label} 必须填写密钥`;
         return;
       }
-      this.statusText = '正在启动...';
-      this.statusDetail = `配置：${active.name}（${cipherOpt.label}）`;
+      this.statusText = '连接中...';
+      this.statusDetail = `正在启动 ${active.name}（${cipherOpt.label}）`;
       vpnExtension.startVpnExtensionAbility(want).catch((err: BusinessError) => {
         this.statusText = '启动失败';
         this.statusDetail = err.message;
       });
     } else {
-      this.statusText = '正在断开...';
+      this.statusText = '断开中...';
       vpnExtension.stopVpnExtensionAbility(want).then(() => {
         this.isConnected = false;
         this.statusText = '未连接';
-        this.statusDetail = '';
+        this.statusDetail = '已断开 n2n6 隧道';
       }).catch((err: BusinessError) => {
         this.statusDetail = err.message;
       });
@@ -275,248 +341,456 @@ struct Index {
 
   @Builder
   StatusTab() {
-    Scroll() {
+    Column({ space: 12 }) {
+      // 顶部标题栏
+      Row() {
+        Text('n2n6')
+          .fontSize(24)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(OHOS_TEXT_PRIMARY)
+        Text('HarmonyOS')
+          .fontSize(12)
+          .fontColor(OHOS_BLUE)
+          .backgroundColor(OHOS_BLUE_SOFT)
+          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+          .borderRadius(10)
+          .margin({ left: 8 })
+        Blank()
+        Text('+ 新建')
+          .fontSize(14)
+          .fontColor(OHOS_BLUE)
+          .fontWeight(FontWeight.Medium)
+          .onClick(() => {
+            this.currentTab = 1;
+            this.openEditor(null);
+          })
+      }
+      .width('100%')
+      .padding({ left: 20, right: 20, top: 14, bottom: 4 })
+
+      // 鸿蒙卡片：大圆形电源开关 + 当前状态
       Column({ space: 12 }) {
-        // 顶部状态与一键启停卡片
-        Column({ space: 12 }) {
-          Row() {
+        Stack({ alignContent: Alignment.Center }) {
+          // 外层光环
+          Circle({ width: 132, height: 132 })
+            .fill(this.isConnected ? OHOS_BLUE_SOFT : '#ECEFF3')
+          // 核心按钮
+          Button({ type: ButtonType.Circle }) {
             Column({ space: 4 }) {
-              Text('n2n6 运行状态')
+              Text(this.isConnected ? '已连接' : '连接')
                 .fontSize(20)
                 .fontWeight(FontWeight.Bold)
-              Text(this.statusText)
-                .fontSize(15)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.isConnected ? '#1677FF' : '#666666')
+                .fontColor('#FFFFFF')
+              Text(this.isConnected ? '点击断开' : '点击启动')
+                .fontSize(11)
+                .fontColor('#E6EEFF')
             }
-            .alignItems(HorizontalAlign.Start)
-            Blank()
-            Button(this.isConnected ? '断开连接' : '启动连接')
-              .backgroundColor(this.isConnected ? '#E5484D' : '#1677FF')
-              .onClick(() => this.toggleVpn())
           }
-          .width('100%')
-
-          if (this.statusDetail.length > 0) {
-            Text(this.statusDetail)
-              .fontSize(12)
-              .fontColor('#666666')
-              .width('100%')
-          }
+          .width(104)
+          .height(104)
+          .backgroundColor(this.isConnected ? OHOS_BLUE : '#98A2B3')
+          .shadow({
+            radius: 16,
+            color: this.isConnected ? '#330A59F7' : '#1F000000',
+            offsetY: 6
+          })
+          .onClick(() => this.toggleVpn())
         }
-        .width('100%')
-        .padding(16)
-        .backgroundColor('#FFFFFF')
-        .borderRadius(12)
+        .margin({ top: 4 })
 
-        // 当前选中配置摘要
-        Column({ space: 8 }) {
-          Row() {
-            Text('当前运行配置')
-              .fontSize(15)
-              .fontWeight(FontWeight.Medium)
-            Blank()
-            Text('切换配置 >')
-              .fontSize(13)
-              .fontColor('#1677FF')
-              .onClick(() => {
-                this.currentTab = 1;
-              })
-          }
-          .width('100%')
+        Text(this.statusText)
+          .fontSize(16)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.isConnected ? OHOS_BLUE : OHOS_TEXT_PRIMARY)
+        Text(this.statusDetail)
+          .fontSize(12)
+          .fontColor(OHOS_TEXT_SECONDARY)
+          .textAlign(TextAlign.Center)
+          .maxLines(2)
+      }
+      .width('calc(100% - 32vp)')
+      .padding({ top: 18, bottom: 18, left: 16, right: 16 })
+      .backgroundColor(OHOS_CARD)
+      .borderRadius(20)
 
-          Text(`名称：${this.getActiveProfile().name}`)
+      // 当前配置摘要卡片（点击跳转配置列表）
+      Row() {
+        Column({ space: 4 }) {
+          Text(`当前配置：${this.getActiveProfile().name}`)
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(OHOS_TEXT_PRIMARY)
+          Text(`${getCipherOption(this.getActiveProfile().cipher).label} · ${formatIpv4Cidr(this.getActiveProfile()) || '未配 IPv4'}`)
+            .fontSize(12)
+            .fontColor(OHOS_TEXT_SECONDARY)
+          Text(`${this.getActiveProfile().supernode || '未填写中心节点'} · ${this.getActiveProfile().enableDefaultRoute ? '默认网段走指定网关' : '仅虚拟网段'}`)
+            .fontSize(12)
+            .fontColor(OHOS_TEXT_SECONDARY)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Text('切换 ›')
+          .fontSize(14)
+          .fontColor(OHOS_BLUE)
+      }
+      .width('calc(100% - 32vp)')
+      .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+      .backgroundColor(OHOS_CARD)
+      .borderRadius(20)
+      .onClick(() => {
+        this.currentTab = 1;
+      })
+
+      // 深色终端日志卡片
+      Column({ space: 8 }) {
+        Row() {
+          Text('运行日志')
             .fontSize(14)
             .fontWeight(FontWeight.Medium)
-            .width('100%')
-          Text(`中心节点：${this.getActiveProfile().supernode || '未填写'}`)
-            .fontSize(13)
-            .fontColor('#555555')
-            .width('100%')
-          Text(`社区：${this.getActiveProfile().community || '未填写'}`)
-            .fontSize(13)
-            .fontColor('#555555')
-            .width('100%')
-          Text(`加密方式：${getCipherOption(this.getActiveProfile().cipher).label}`)
-            .fontSize(13)
-            .fontColor('#555555')
-            .width('100%')
-          Text(`虚拟 IPv4：${this.getActiveProfile().ipv4 || '未配置'}`)
-            .fontSize(13)
-            .fontColor('#555555')
-            .width('100%')
-          if (this.getActiveProfile().ipv6.length > 0) {
-            Text(`虚拟 IPv6：${this.getActiveProfile().ipv6}`)
-              .fontSize(13)
-              .fontColor('#555555')
-              .width('100%')
-          }
-          Text(`路由模式：${this.getActiveProfile().enableDefaultRoute ? '默认网段走指定网关' : '仅虚拟网段'}`)
-            .fontSize(13)
-            .fontColor('#555555')
-            .width('100%')
-        }
-        .width('100%')
-        .padding(14)
-        .backgroundColor('#FFFFFF')
-        .borderRadius(12)
-
-        // 运行日志
-        Column({ space: 8 }) {
-          Row() {
-            Text('运行日志')
-              .fontSize(15)
-              .fontWeight(FontWeight.Medium)
-            Blank()
-            Text('清空')
-              .fontSize(13)
-              .fontColor('#888888')
-              .onClick(() => {
-                this.logs = [];
-              })
-          }
-          .width('100%')
-
-          if (this.logs.length === 0) {
-            Text('暂无日志，启动连接后这里会显示实际启动参数与运行状态')
+            .fontColor(OHOS_TEXT_PRIMARY)
+          Blank()
+          if (this.copyTip.length > 0) {
+            Text(this.copyTip)
               .fontSize(12)
-              .fontColor('#999999')
-              .width('100%')
-          } else {
-            ForEach(this.logs, (line: string, idx: number) => {
-              Text(line)
-                .fontSize(11)
-                .fontColor('#333333')
-                .width('100%')
-            }, (line: string, idx: number) => `${idx}_${line}`)
+              .fontColor(OHOS_BLUE)
+              .margin({ right: 12 })
           }
+          Text('复制日志')
+            .fontSize(13)
+            .fontColor(OHOS_BLUE)
+            .margin({ right: 14 })
+            .onClick(() => this.copyLogs())
+          Text('清空')
+            .fontSize(13)
+            .fontColor(OHOS_TEXT_SECONDARY)
+            .onClick(() => {
+              this.logs = [];
+            })
         }
         .width('100%')
-        .padding(14)
-        .backgroundColor('#FFFFFF')
-        .borderRadius(12)
+        .padding({ left: 4, right: 4 })
+
+        Scroll() {
+          Column({ space: 3 }) {
+            if (this.logs.length === 0) {
+              Text('暂无日志，点击“连接”后将显示启动参数与实时日志')
+                .fontSize(12)
+                .fontColor('#98A2B3')
+                .width('100%')
+            } else {
+              ForEach(this.logs, (line: string, idx: number) => {
+                Text(line)
+                  .fontSize(11)
+                  .fontFamily('monospace')
+                  .fontColor('#E4E7EC')
+                  .width('100%')
+              }, (line: string, idx: number) => `${idx}_${line}`)
+            }
+          }
+          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+        }
+        .layoutWeight(1)
+        .width('100%')
+        .padding(12)
+        .backgroundColor('#181A20')
+        .borderRadius(14)
       }
-      .padding(16)
+      .layoutWeight(1)
+      .width('calc(100% - 32vp)')
+      .padding(12)
+      .margin({ bottom: 10 })
+      .backgroundColor(OHOS_CARD)
+      .borderRadius(20)
     }
     .width('100%')
     .height('100%')
-    .backgroundColor('#ECEFF4')
+    .backgroundColor(OHOS_BG)
+  }
+
+  @Builder
+  FormField(label: string, placeholder: string, value: string, onChanged: (v: string) => void,
+            inputType: InputType = InputType.Normal) {
+    Column({ space: 6 }) {
+      Text(label)
+        .fontSize(12)
+        .fontColor(OHOS_TEXT_SECONDARY)
+        .alignSelf(ItemAlign.Start)
+      TextInput({ placeholder: placeholder, text: value })
+        .type(inputType)
+        .backgroundColor('#F5F7FA')
+        .borderRadius(12)
+        .height(42)
+        .onChange(onChanged)
+    }
+    .width('100%')
   }
 
   @Builder
   ProfileEditor() {
-    Scroll() {
-      Column({ space: 12 }) {
-        Row() {
-          Text(this.isCreating ? '新增连接配置' : '编辑连接配置')
-            .fontSize(18)
-            .fontWeight(FontWeight.Bold)
-          Blank()
-          Button('取消')
-            .type(ButtonType.Normal)
-            .fontColor('#555555')
-            .backgroundColor('#E5E7EB')
-            .borderRadius(8)
-            .onClick(() => {
-              this.isEditing = false;
-            })
-        }
-        .width('100%')
-
-        Column({ space: 10 }) {
-          Text('配置名称').fontSize(13).fontColor('#666666').alignSelf(ItemAlign.Start)
-          TextInput({ placeholder: '例如：家里 / 公司', text: this.editName })
-            .onChange((v) => { this.editName = v; })
-
-          Text('中心节点 (host:port)').fontSize(13).fontColor('#666666').alignSelf(ItemAlign.Start)
-          TextInput({ placeholder: '例如：1.2.3.4:7654', text: this.editSupernode })
-            .onChange((v) => { this.editSupernode = v; })
-
-          Text('社区名称 (community)').fontSize(13).fontColor('#666666').alignSelf(ItemAlign.Start)
-          TextInput({ placeholder: '社区名称', text: this.editCommunity })
-            .onChange((v) => { this.editCommunity = v; })
-
-          Text('加密方式').fontSize(13).fontColor('#666666').alignSelf(ItemAlign.Start)
-          Select(CIPHER_OPTIONS.map((opt) => ({ value: opt.label })))
-            .selected(this.editCipherIndex)
-            .value(CIPHER_OPTIONS[this.editCipherIndex].label)
-            .width('100%')
-            .onSelect((index: number) => {
-              this.editCipherIndex = index;
-            })
-
-          Text('加密密钥').fontSize(13).fontColor('#666666').alignSelf(ItemAlign.Start)
-          TextInput({ placeholder: '选“不加密”时可留空', text: this.editKey })
-            .type(InputType.Password)
-            .onChange((v) => { this.editKey = v; })
-
-          Row({ space: 8 }) {
-            Column({ space: 4 }) {
-              Text('虚拟 IPv4').fontSize(13).fontColor('#666666').alignSelf(ItemAlign.Start)
-              TextInput({ placeholder: '192.168.254.10/24', text: this.editIpv4 })
-                .onChange((v) => { this.editIpv4 = v; })
-            }
-            .layoutWeight(1)
-
-            Column({ space: 4 }) {
-              Text('MTU').fontSize(13).fontColor('#666666').alignSelf(ItemAlign.Start)
-              TextInput({ placeholder: '1380', text: this.editMtuStr })
-                .type(InputType.Number)
-                .onChange((v) => { this.editMtuStr = v; })
-            }
-            .width(96)
-          }
-
-          Text('虚拟 IPv6（可选）').fontSize(13).fontColor('#666666').alignSelf(ItemAlign.Start)
-          TextInput({ placeholder: '例 fd00::10/64', text: this.editIpv6 })
-            .onChange((v) => { this.editIpv6 = v; })
-
-          Text('默认 IPv4 网关').fontSize(13).fontColor('#666666').alignSelf(ItemAlign.Start)
-          TextInput({ placeholder: '例 192.168.254.1', text: this.editDefaultGateway })
-            .onChange((v) => { this.editDefaultGateway = v; })
-
-          Text('默认 IPv6 网关（可选）').fontSize(13).fontColor('#666666').alignSelf(ItemAlign.Start)
-          TextInput({ placeholder: '例 fd00::1', text: this.editDefaultGateway6 })
-            .onChange((v) => { this.editDefaultGateway6 = v; })
-
-          Row() {
-            Text('默认网段(0.0.0.0/0)走指定网关').fontSize(14)
-            Blank()
-            Toggle({ type: ToggleType.Switch, isOn: this.editEnableDefaultRoute })
-              .onChange((isOn: boolean) => { this.editEnableDefaultRoute = isOn; })
-          }
-          .width('100%')
-
-          Text('自定义子网路由（每行一条）').fontSize(13).fontColor('#666666').alignSelf(ItemAlign.Start)
-          TextArea({
-            placeholder: '例如：\n192.168.1.0/24\n10.10.0.0/16 via 192.168.254.2',
-            text: this.editCustomRoutes
+    Column() {
+      // 顶部栏
+      Row() {
+        Button('取消')
+          .height(34)
+          .fontSize(14)
+          .fontColor(OHOS_TEXT_SECONDARY)
+          .backgroundColor('#E5E7EB')
+          .borderRadius(17)
+          .onClick(() => {
+            this.isEditing = false;
           })
-            .height(84)
-            .onChange((v) => { this.editCustomRoutes = v; })
+        Blank()
+        Text(this.isCreating ? '新增配置' : '更新配置')
+          .fontSize(18)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(OHOS_TEXT_PRIMARY)
+        Blank()
+        Button('保存')
+          .height(34)
+          .fontSize(14)
+          .fontColor('#FFFFFF')
+          .backgroundColor(OHOS_BLUE)
+          .borderRadius(17)
+          .onClick(() => this.saveEditor())
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 12, bottom: 10 })
 
+      Scroll() {
+        Column({ space: 12 }) {
           if (this.editTip.length > 0) {
             Text(this.editTip)
-              .fontSize(12)
-              .fontColor('#E5484D')
+              .fontSize(13)
+              .fontColor(OHOS_DANGER)
               .width('100%')
+              .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+              .backgroundColor('#FEECEB')
+              .borderRadius(12)
           }
 
-          Button('保存配置')
+          // 基础连接分组卡片（仅 n2n6，无需版本选择）
+          Column({ space: 12 }) {
+            Text('基础连接 (n2n6)')
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(OHOS_BLUE)
+              .alignSelf(ItemAlign.Start)
+
+            this.FormField('配置名称', '例如：家里 / 公司', this.editName, (v) => { this.editName = v; })
+            this.FormField('中心节点', 'host:port，例如 1.2.3.4:10084', this.editSupernode,
+              (v) => { this.editSupernode = v; })
+            this.FormField('组名 (community)', '请输入组名', this.editCommunity,
+              (v) => { this.editCommunity = v; })
+            this.FormField('密钥', '选“不加密”时可留空', this.editKey,
+              (v) => { this.editKey = v; }, InputType.Password)
+
+            Row({ space: 10 }) {
+              Column({ space: 6 }) {
+                Text('IP 地址').fontSize(12).fontColor(OHOS_TEXT_SECONDARY).alignSelf(ItemAlign.Start)
+                TextInput({ placeholder: '192.168.163.12', text: this.editIpv4 })
+                  .backgroundColor('#F5F7FA')
+                  .borderRadius(12)
+                  .height(42)
+                  .onChange((v) => { this.editIpv4 = v; })
+              }
+              .layoutWeight(1)
+
+              Column({ space: 6 }) {
+                Text('子网掩码').fontSize(12).fontColor(OHOS_TEXT_SECONDARY).alignSelf(ItemAlign.Start)
+                TextInput({ placeholder: '255.255.255.0', text: this.editNetmask })
+                  .backgroundColor('#F5F7FA')
+                  .borderRadius(12)
+                  .height(42)
+                  .onChange((v) => { this.editNetmask = v; })
+              }
+              .layoutWeight(1)
+            }
             .width('100%')
-            .backgroundColor('#1677FF')
-            .onClick(() => this.saveEditor())
+          }
+          .width('100%')
+          .padding(16)
+          .backgroundColor(OHOS_CARD)
+          .borderRadius(20)
+
+          // 可折叠“更多设置”卡片
+          Column({ space: 12 }) {
+            Row() {
+              Text('更多设置')
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(OHOS_TEXT_PRIMARY)
+              Blank()
+              Text(this.showMoreSettings ? '收起 ▲' : '展开 ▼')
+                .fontSize(13)
+                .fontColor(OHOS_BLUE)
+            }
+            .width('100%')
+            .onClick(() => {
+              this.showMoreSettings = !this.showMoreSettings;
+            })
+
+            if (this.showMoreSettings) {
+              Column({ space: 6 }) {
+                Text('加密方式').fontSize(12).fontColor(OHOS_TEXT_SECONDARY).alignSelf(ItemAlign.Start)
+                Select(CIPHER_OPTIONS.map((opt) => ({ value: opt.label })))
+                  .selected(this.editCipherIndex)
+                  .value(CIPHER_OPTIONS[this.editCipherIndex].label)
+                  .width('100%')
+                  .height(42)
+                  .backgroundColor('#F5F7FA')
+                  .borderRadius(12)
+                  .onSelect((index: number) => {
+                    this.editCipherIndex = index;
+                  })
+              }
+              .width('100%')
+
+              this.FormField('中心节点 2（备用）', '可选 host:port', this.editSupernode2,
+                (v) => { this.editSupernode2 = v; })
+
+              Row({ space: 10 }) {
+                Column({ space: 6 }) {
+                  Text('MTU').fontSize(12).fontColor(OHOS_TEXT_SECONDARY).alignSelf(ItemAlign.Start)
+                  TextInput({ placeholder: '1290', text: this.editMtuStr })
+                    .type(InputType.Number)
+                    .backgroundColor('#F5F7FA')
+                    .borderRadius(12)
+                    .height(42)
+                    .onChange((v) => { this.editMtuStr = v; })
+                }
+                .layoutWeight(1)
+
+                Column({ space: 6 }) {
+                  Text('本地端口').fontSize(12).fontColor(OHOS_TEXT_SECONDARY).alignSelf(ItemAlign.Start)
+                  TextInput({ placeholder: '0 (随机)', text: this.editLocalPortStr })
+                    .type(InputType.Number)
+                    .backgroundColor('#F5F7FA')
+                    .borderRadius(12)
+                    .height(42)
+                    .onChange((v) => { this.editLocalPortStr = v; })
+                }
+                .layoutWeight(1)
+              }
+              .width('100%')
+
+              this.FormField('IPv6 地址/前缀（可选）', '例如 fd00::10/64', this.editIpv6,
+                (v) => { this.editIpv6 = v; })
+
+              // 中心节点 DNS 地址族（鸿蒙分段单选风格）
+              Column({ space: 6 }) {
+                Text('中心节点 DNS 地址族')
+                  .fontSize(12)
+                  .fontColor(OHOS_TEXT_SECONDARY)
+                  .alignSelf(ItemAlign.Start)
+                Row({ space: 8 }) {
+                  Button('自动')
+                    .layoutWeight(1)
+                    .height(34)
+                    .fontSize(13)
+                    .fontColor(this.editIpFamily === 0 ? '#FFFFFF' : OHOS_TEXT_PRIMARY)
+                    .backgroundColor(this.editIpFamily === 0 ? OHOS_BLUE : '#F1F3F5')
+                    .onClick(() => { this.editIpFamily = 0; })
+                  Button('IPv4')
+                    .layoutWeight(1)
+                    .height(34)
+                    .fontSize(13)
+                    .fontColor(this.editIpFamily === 4 ? '#FFFFFF' : OHOS_TEXT_PRIMARY)
+                    .backgroundColor(this.editIpFamily === 4 ? OHOS_BLUE : '#F1F3F5')
+                    .onClick(() => { this.editIpFamily = 4; })
+                  Button('IPv6')
+                    .layoutWeight(1)
+                    .height(34)
+                    .fontSize(13)
+                    .fontColor(this.editIpFamily === 6 ? '#FFFFFF' : OHOS_TEXT_PRIMARY)
+                    .backgroundColor(this.editIpFamily === 6 ? OHOS_BLUE : '#F1F3F5')
+                    .onClick(() => { this.editIpFamily = 6; })
+                }
+                .width('100%')
+              }
+              .width('100%')
+
+              this.FormField('网关 IP', '例如 192.168.163.8', this.editDefaultGateway,
+                (v) => { this.editDefaultGateway = v; })
+              this.FormField('IPv6 网关（可选）', '例如 fd00::1', this.editDefaultGateway6,
+                (v) => { this.editDefaultGateway6 = v; })
+              this.FormField('DNS 服务器 IP（可选）', '多个用逗号分隔', this.editDnsServer,
+                (v) => { this.editDnsServer = v; })
+              this.FormField('MAC 地址（可选）', '例如 e2:3a:9f:a4:b3:eb', this.editMac,
+                (v) => { this.editMac = v; })
+
+              Row() {
+                Text('默认网段走指定网关').fontSize(14).fontColor(OHOS_TEXT_PRIMARY)
+                Blank()
+                Toggle({ type: ToggleType.Switch, isOn: this.editEnableDefaultRoute })
+                  .selectedColor(OHOS_BLUE)
+                  .onChange((isOn: boolean) => { this.editEnableDefaultRoute = isOn; })
+              }
+              .width('100%')
+
+              Column({ space: 6 }) {
+                Text('自定义子网路由（每行一条）')
+                  .fontSize(12)
+                  .fontColor(OHOS_TEXT_SECONDARY)
+                  .alignSelf(ItemAlign.Start)
+                TextArea({
+                  placeholder: '例如：\n192.168.1.0/24\n10.10.0.0/16 via 192.168.163.8',
+                  text: this.editCustomRoutes
+                })
+                  .backgroundColor('#F5F7FA')
+                  .borderRadius(12)
+                  .height(84)
+                  .onChange((v) => { this.editCustomRoutes = v; })
+              }
+              .width('100%')
+
+              Row() {
+                Text('允许转发 (-r)').fontSize(14).fontColor(OHOS_TEXT_PRIMARY)
+                Blank()
+                Toggle({ type: ToggleType.Switch, isOn: this.editEnableRouting })
+                  .selectedColor(OHOS_BLUE)
+                  .onChange((isOn: boolean) => { this.editEnableRouting = isOn; })
+              }
+              .width('100%')
+
+              Row() {
+                Text('接受多播 MAC 地址 (-E)').fontSize(14).fontColor(OHOS_TEXT_PRIMARY)
+                Blank()
+                Toggle({ type: ToggleType.Switch, isOn: this.editEnableMulticast })
+                  .selectedColor(OHOS_BLUE)
+                  .onChange((isOn: boolean) => { this.editEnableMulticast = isOn; })
+              }
+              .width('100%')
+
+              Column({ space: 6 }) {
+                Text('消息级别').fontSize(12).fontColor(OHOS_TEXT_SECONDARY).alignSelf(ItemAlign.Start)
+                Select(TRACE_LEVEL_OPTIONS.map((opt) => ({ value: opt.label })))
+                  .selected(this.editTraceLevelIndex)
+                  .value(TRACE_LEVEL_OPTIONS[this.editTraceLevelIndex].label)
+                  .width('100%')
+                  .height(42)
+                  .backgroundColor('#F5F7FA')
+                  .borderRadius(12)
+                  .onSelect((index: number) => {
+                    this.editTraceLevelIndex = index;
+                  })
+              }
+              .width('100%')
+            }
+          }
+          .width('100%')
+          .padding(16)
+          .backgroundColor(OHOS_CARD)
+          .borderRadius(20)
         }
-        .width('100%')
-        .padding(14)
-        .backgroundColor('#FFFFFF')
-        .borderRadius(12)
+        .padding({ left: 16, right: 16, bottom: 24 })
       }
-      .padding(16)
+      .layoutWeight(1)
     }
     .width('100%')
     .height('100%')
-    .backgroundColor('#ECEFF4')
+    .backgroundColor(OHOS_BG)
   }
 
   @Builder
@@ -524,89 +798,95 @@ struct Index {
     if (this.isEditing) {
       this.ProfileEditor()
     } else {
-      Scroll() {
-        Column({ space: 12 }) {
-          Row() {
-            Text('VPN 连接配置')
-              .fontSize(20)
-              .fontWeight(FontWeight.Bold)
-            Blank()
-            Button('+ 新增')
-              .height(34)
-              .fontSize(13)
-              .backgroundColor('#1677FF')
-              .onClick(() => this.openEditor(null))
-          }
-          .width('100%')
+      Column({ space: 12 }) {
+        Row() {
+          Text('连接配置')
+            .fontSize(24)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(OHOS_TEXT_PRIMARY)
+          Blank()
+          Button('+ 新增')
+            .height(34)
+            .fontSize(13)
+            .fontColor('#FFFFFF')
+            .backgroundColor(OHOS_BLUE)
+            .borderRadius(17)
+            .onClick(() => this.openEditor(null))
+        }
+        .width('100%')
+        .padding({ left: 20, right: 20, top: 14, bottom: 4 })
 
-          ForEach(this.profiles, (item: N2nProfile) => {
-            Column({ space: 8 }) {
-              Row() {
-                Row({ space: 8 }) {
-                  Radio({ value: item.id, group: 'activeProfileGroup' })
-                    .checked(item.id === this.activeProfileId)
-                    .onChange((isChecked: boolean) => {
-                      if (isChecked) {
-                        this.selectProfile(item.id);
-                      }
-                    })
-                  Column({ space: 2 }) {
-                    Text(item.name)
-                      .fontSize(16)
-                      .fontWeight(FontWeight.Medium)
-                    Text(item.id === this.activeProfileId ? '当前选中' : '点击设为当前')
-                      .fontSize(11)
-                      .fontColor(item.id === this.activeProfileId ? '#1677FF' : '#999999')
+        Scroll() {
+          Column({ space: 12 }) {
+            ForEach(this.profiles, (item: N2nProfile) => {
+              Column({ space: 8 }) {
+                Row() {
+                  Row({ space: 10 }) {
+                    Circle({ width: 22, height: 22 })
+                      .fill(item.id === this.activeProfileId ? OHOS_BLUE : '#FFFFFF')
+                      .stroke(item.id === this.activeProfileId ? OHOS_BLUE : '#C0C6D0')
+                      .strokeWidth(2)
+                    Column({ space: 2 }) {
+                      Text(item.name)
+                        .fontSize(16)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(OHOS_TEXT_PRIMARY)
+                      Text(item.id === this.activeProfileId ? '当前选中配置' : '点击选中此配置')
+                        .fontSize(11)
+                        .fontColor(item.id === this.activeProfileId ? OHOS_BLUE : '#98A2B3')
+                    }
+                    .alignItems(HorizontalAlign.Start)
                   }
-                  .alignItems(HorizontalAlign.Start)
-                }
-                .onClick(() => this.selectProfile(item.id))
+                  .layoutWeight(1)
+                  .onClick(() => this.selectProfile(item.id))
 
-                Blank()
-
-                Row({ space: 8 }) {
-                  Button('编辑')
-                    .height(30)
-                    .fontSize(12)
-                    .fontColor('#1677FF')
-                    .backgroundColor('#EBF3FF')
-                    .onClick(() => this.openEditor(item))
-                  if (this.profiles.length > 1) {
-                    Button('删除')
+                  Row({ space: 8 }) {
+                    Button('编辑')
                       .height(30)
                       .fontSize(12)
-                      .fontColor('#E5484D')
-                      .backgroundColor('#FDECEC')
-                      .onClick(() => this.deleteProfile(item.id))
+                      .fontColor(OHOS_BLUE)
+                      .backgroundColor(OHOS_BLUE_SOFT)
+                      .borderRadius(15)
+                      .onClick(() => this.openEditor(item))
+                    if (this.profiles.length > 1) {
+                      Button('删除')
+                        .height(30)
+                        .fontSize(12)
+                        .fontColor(OHOS_DANGER)
+                        .backgroundColor('#FEECEB')
+                        .borderRadius(15)
+                        .onClick(() => this.deleteProfile(item.id))
+                    }
                   }
                 }
+                .width('100%')
+
+                Text(`节点：${item.supernode || '未填写'}  ·  组名：${item.community}`)
+                  .fontSize(12)
+                  .fontColor(OHOS_TEXT_SECONDARY)
+                  .width('100%')
+                Text(`加密：${getCipherOption(item.cipher).label}  ·  IP：${formatIpv4Cidr(item) || '未配置'}  ·  日志：${getTraceLevelLabel(item.traceLevel)}`)
+                  .fontSize(12)
+                  .fontColor(OHOS_TEXT_SECONDARY)
+                  .width('100%')
               }
               .width('100%')
-
-              Text(`节点：${item.supernode || '未填写'}  |  社区：${item.community}`)
-                .fontSize(12)
-                .fontColor('#555555')
-                .width('100%')
-              Text(`加密：${getCipherOption(item.cipher).label}  |  IPv4：${item.ipv4 || '未配置'}`)
-                .fontSize(12)
-                .fontColor('#555555')
-                .width('100%')
-            }
-            .width('100%')
-            .padding(14)
-            .backgroundColor('#FFFFFF')
-            .borderRadius(12)
-            .border({
-              width: item.id === this.activeProfileId ? 1.5 : 0,
-              color: '#1677FF'
-            })
-          }, (item: N2nProfile) => `${item.id}_${item.name}_${item.cipher}_${item.supernode}_${item.ipv4}_${item.id === this.activeProfileId}`)
+              .padding(16)
+              .backgroundColor(OHOS_CARD)
+              .borderRadius(20)
+              .border({
+                width: item.id === this.activeProfileId ? 1.5 : 0,
+                color: OHOS_BLUE
+              })
+            }, (item: N2nProfile) => `${item.id}_${item.name}_${item.cipher}_${item.supernode}_${item.ipv4}_${item.netmask}_${item.traceLevel}_${item.id === this.activeProfileId}`)
+          }
+          .padding({ left: 16, right: 16, bottom: 20 })
         }
-        .padding(16)
+        .layoutWeight(1)
       }
       .width('100%')
       .height('100%')
-      .backgroundColor('#ECEFF4')
+      .backgroundColor(OHOS_BG)
     }
   }
 
@@ -623,10 +903,12 @@ struct Index {
       .tabBar('连接配置')
     }
     .barMode(BarMode.Fixed)
+    .barBackgroundColor('#FFFFFF')
     .onChange((index: number) => {
       this.currentTab = index;
     })
     .width('100%')
     .height('100%')
+    .backgroundColor(OHOS_BG)
   }
 }

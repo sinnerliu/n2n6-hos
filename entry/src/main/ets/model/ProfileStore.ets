@@ -1,6 +1,6 @@
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
-import { N2nProfile, DEFAULT_PROFILE, cloneProfile } from './N2nProfile';
+import { N2nProfile, DEFAULT_PROFILE, cloneProfile, normalizeProfile } from './N2nProfile';
 
 const STORE_NAME = 'n2n6_profiles_store';
 const KEY_PROFILES = 'profiles_json';
@@ -18,12 +18,13 @@ export async function loadProfiles(context: common.Context): Promise<ProfileStor
     const savedActiveId = (await pref.get(KEY_ACTIVE_ID, '')) as string;
 
     if (raw && raw.length > 0) {
-      const parsed = JSON.parse(raw) as N2nProfile[];
+      const parsed = JSON.parse(raw) as Partial<N2nProfile>[];
       if (Array.isArray(parsed) && parsed.length > 0) {
-        const hasActive = parsed.some((p) => p.id === savedActiveId);
+        const normalized: N2nProfile[] = parsed.map((p) => normalizeProfile(p));
+        const hasActive = normalized.some((p) => p.id === savedActiveId);
         return {
-          profiles: parsed,
-          activeId: hasActive ? savedActiveId : parsed[0].id
+          profiles: normalized,
+          activeId: hasActive ? savedActiveId : normalized[0].id
         };
       }
     }

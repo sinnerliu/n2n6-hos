@@ -234,11 +234,15 @@ static napi_value StartEdge(napi_env env, napi_callback_info info) {
     CopyStr(cfg.key, sizeof(cfg.key), GetStringProp(env, args[0], "key"));
     CopyStr(cfg.cipher, sizeof(cfg.cipher), GetStringProp(env, args[0], "cipher", "aes"));
     CopyStr(cfg.supernode, sizeof(cfg.supernode), GetStringProp(env, args[0], "supernode"));
+    CopyStr(cfg.supernode2, sizeof(cfg.supernode2), GetStringProp(env, args[0], "supernode2"));
     CopyStr(cfg.ipv4, sizeof(cfg.ipv4), GetStringProp(env, args[0], "ipv4"));
     CopyStr(cfg.ipv6, sizeof(cfg.ipv6), GetStringProp(env, args[0], "ipv6"));
     CopyStr(cfg.default_gw4, sizeof(cfg.default_gw4), GetStringProp(env, args[0], "defaultGateway"));
     CopyStr(cfg.default_gw6, sizeof(cfg.default_gw6), GetStringProp(env, args[0], "defaultGateway6"));
     CopyStr(cfg.mac, sizeof(cfg.mac), GetStringProp(env, args[0], "mac"));
+    cfg.ip_family = GetIntProp(env, args[0], "ipFamily", 0);
+    cfg.local_port = GetIntProp(env, args[0], "localPort", 0);
+    cfg.trace_level = GetIntProp(env, args[0], "traceLevel", 2);
     cfg.mtu = GetIntProp(env, args[0], "mtu", 1380);
     cfg.enable_multicast = GetBoolProp(env, args[0], "enableMulticast", false) ? 1 : 0;
     cfg.enable_compress = GetBoolProp(env, args[0], "enableCompress", false) ? 1 : 0;

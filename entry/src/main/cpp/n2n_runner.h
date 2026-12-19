@@ -17,11 +17,15 @@ typedef struct n2n_ohos_config {
     char key[128];
     char cipher[16];      /* none / tf / aes / cc20 / speck */
     char supernode[256];
+    char supernode2[256]; /* 备用中心节点（可选） */
     char ipv4[64];        /* 例如 192.168.254.10/24 或空 */
     char ipv6[96];        /* 例如 fd00::10/64 或空 */
     char default_gw4[64]; /* 默认 IPv4 网关（可选） */
     char default_gw6[96]; /* 默认 IPv6 网关（可选） */
     char mac[32];         /* 可选固定 MAC */
+    int ip_family;        /* 0: 自动, 4: IPv4, 6: IPv6 */
+    int local_port;       /* 0: 随机端口 */
+    int trace_level;      /* 0: 错误, 1: 警告, 2: 常规, 3: 信息, 4: 调试 */
     int mtu;
     int enable_multicast;
     int enable_compress;

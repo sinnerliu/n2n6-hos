@@ -5,10 +5,17 @@ export interface N2nProfile {
   key: string;
   cipher: string;
   supernode: string;
-  ipv4: string;
-  ipv6: string;
+  supernode2: string;
+  ipv4: string;        // 支持纯 IP（配合 netmask）或 CIDR
+  netmask: string;     // 例如 255.255.255.0
+  ipv6: string;        // 例如 fd00::10/64
   defaultGateway: string;
   defaultGateway6: string;
+  dnsServer: string;   // DNS 服务器 IP（可选，支持逗号分隔多个）
+  mac: string;         // 固定 MAC（可选）
+  ipFamily: number;    // 0: 自动, 4: IPv4, 6: IPv6
+  localPort: number;   // 0: 随机
+  traceLevel: number;  // 0: 错误, 1: 警告, 2: 常规, 3: 信息, 4: 调试
   enableDefaultRoute: boolean;
   customRoutes: string;
   mtu: number;
@@ -24,12 +31,25 @@ export interface CipherOption {
   requireKey: boolean;
 }
 
+export interface TraceLevelOption {
+  value: number;
+  label: string;
+}
+
 export const CIPHER_OPTIONS: CipherOption[] = [
   { value: 'cc20', label: 'ChaCha20 (-A4 默认)', flag: '-A4', requireKey: true },
   { value: 'aes', label: 'AES-CBC (-A3)', flag: '-A3', requireKey: true },
   { value: 'tf', label: 'Twofish (-A2)', flag: '-A2', requireKey: false },
   { value: 'speck', label: 'Speck (-A5)', flag: '-A5', requireKey: true },
   { value: 'none', label: '不加密 (-A1)', flag: '-A1', requireKey: false }
+];
+
+export const TRACE_LEVEL_OPTIONS: TraceLevelOption[] = [
+  { value: 0, label: '错误 (ERROR)' },
+  { value: 1, label: '警告 (WARNING)' },
+  { value: 2, label: '常规 (NORMAL)' },
+  { value: 3, label: '信息 (INFO)' },
+  { value: 4, label: '调试 (DEBUG)' }
 ];
 
 export function getCipherOption(cipher: string): CipherOption {
@@ -39,6 +59,15 @@ export function getCipherOption(cipher: string): CipherOption {
     }
   }
   return CIPHER_OPTIONS[0];
+}
+
+export function getTraceLevelLabel(level: number): string {
+  for (let i = 0; i < TRACE_LEVEL_OPTIONS.length; i++) {
+    if (TRACE_LEVEL_OPTIONS[i].value === level) {
+      return TRACE_LEVEL_OPTIONS[i].label;
+    }
+  }
+  return TRACE_LEVEL_OPTIONS[2].label;
 }
 
 export interface ParsedRoute {
@@ -56,16 +85,23 @@ export const DEFAULT_PROFILE: N2nProfile = {
   key: '',
   cipher: 'cc20',
   supernode: '127.0.0.1:7654',
-  ipv4: '192.168.254.10/24',
+  supernode2: '',
+  ipv4: '192.168.254.10',
+  netmask: '255.255.255.0',
   ipv6: '',
   defaultGateway: '192.168.254.1',
   defaultGateway6: '',
+  dnsServer: '',
+  mac: '',
+  ipFamily: 0,
+  localPort: 0,
+  traceLevel: 2,
   enableDefaultRoute: false,
   customRoutes: '',
-  mtu: 1380,
+  mtu: 1290,
   enableMulticast: false,
   enableCompress: false,
-  enableRouting: false
+  enableRouting: true
 };
 
 export function createEmptyProfile(seq: number): N2nProfile {
@@ -76,38 +112,117 @@ export function createEmptyProfile(seq: number): N2nProfile {
     key: '',
     cipher: 'cc20',
     supernode: '',
-    ipv4: '192.168.254.10/24',
+    supernode2: '',
+    ipv4: '192.168.254.10',
+    netmask: '255.255.255.0',
     ipv6: '',
     defaultGateway: '192.168.254.1',
     defaultGateway6: '',
+    dnsServer: '',
+    mac: '',
+    ipFamily: 0,
+    localPort: 0,
+    traceLevel: 2,
     enableDefaultRoute: false,
     customRoutes: '',
-    mtu: 1380,
+    mtu: 1290,
     enableMulticast: false,
     enableCompress: false,
-    enableRouting: false
+    enableRouting: true
+  };
+}
+
+export function normalizeProfile(raw: Partial<N2nProfile>): N2nProfile {
+  let ipv4 = (raw.ipv4 ?? DEFAULT_PROFILE.ipv4).trim();
+  let netmask = (raw.netmask ?? DEFAULT_PROFILE.netmask).trim();
+  // 兼容旧格式 ipv4="192.168.1.10/24"
+  if (ipv4.includes('/')) {
+    const parts = ipv4.split('/');
+    ipv4 = parts[0].trim();
+    const prefix = Number.parseInt(parts[1].trim(), 10);
+    if (!Number.isNaN(prefix) && prefix >= 0 && prefix <= 32) {
+      netmask = prefixToNetmask(prefix);
+    }
+  }
+  return {
+    id: raw.id ?? `profile-${Date.now()}`,
+    name: raw.name ?? '未命名配置',
+    community: raw.community ?? 'mynetwork',
+    key: raw.key ?? '',
+    cipher: raw.cipher ?? 'cc20',
+    supernode: raw.supernode ?? '',
+    supernode2: raw.supernode2 ?? '',
+    ipv4: ipv4,
+    netmask: netmask || '255.255.255.0',
+    ipv6: raw.ipv6 ?? '',
+    defaultGateway: raw.defaultGateway ?? '',
+    defaultGateway6: raw.defaultGateway6 ?? '',
+    dnsServer: raw.dnsServer ?? '',
+    mac: raw.mac ?? '',
+    ipFamily: raw.ipFamily ?? 0,
+    localPort: raw.localPort ?? 0,
+    traceLevel: raw.traceLevel ?? 2,
+    enableDefaultRoute: raw.enableDefaultRoute ?? false,
+    customRoutes: raw.customRoutes ?? '',
+    mtu: raw.mtu && raw.mtu > 0 ? raw.mtu : 1290,
+    enableMulticast: raw.enableMulticast ?? false,
+    enableCompress: raw.enableCompress ?? false,
+    enableRouting: raw.enableRouting ?? true
   };
 }
 
 export function cloneProfile(src: N2nProfile): N2nProfile {
-  return {
-    id: src.id,
-    name: src.name,
-    community: src.community,
-    key: src.key,
-    cipher: src.cipher,
-    supernode: src.supernode,
-    ipv4: src.ipv4,
-    ipv6: src.ipv6,
-    defaultGateway: src.defaultGateway,
-    defaultGateway6: src.defaultGateway6,
-    enableDefaultRoute: src.enableDefaultRoute,
-    customRoutes: src.customRoutes,
-    mtu: src.mtu,
-    enableMulticast: src.enableMulticast,
-    enableCompress: src.enableCompress,
-    enableRouting: src.enableRouting
-  };
+  return normalizeProfile(src);
+}
+
+export function netmaskToPrefix(mask: string): number {
+  const parts = mask.trim().split('.');
+  if (parts.length !== 4) {
+    return 24;
+  }
+  let bits = 0;
+  for (let i = 0; i < 4; i++) {
+    let octet = Number.parseInt(parts[i], 10);
+    if (Number.isNaN(octet) || octet < 0 || octet > 255) {
+      return 24;
+    }
+    for (let b = 7; b >= 0; b--) {
+      if ((octet & (1 << b)) !== 0) {
+        bits++;
+      } else {
+        return bits;
+      }
+    }
+  }
+  return bits;
+}
+
+export function prefixToNetmask(prefix: number): string {
+  const p = Math.max(0, Math.min(32, prefix));
+  const out: number[] = [0, 0, 0, 0];
+  let rem = p;
+  for (let i = 0; i < 4; i++) {
+    if (rem >= 8) {
+      out[i] = 255;
+      rem -= 8;
+    } else if (rem > 0) {
+      out[i] = (0xFF << (8 - rem)) & 0xFF;
+      rem = 0;
+    }
+  }
+  return `${out[0]}.${out[1]}.${out[2]}.${out[3]}`;
+}
+
+export function formatIpv4Cidr(profile: N2nProfile): string {
+  const ip = profile.ipv4.trim();
+  if (!ip) {
+    return '';
+  }
+  if (ip === 'dhcp' || ip.includes('/')) {
+    return ip;
+  }
+  const prefix = netmaskToPrefix(profile.netmask || '255.255.255.0');
+  return `${ip}/${prefix}`;
 }
 
 export function splitCidr(cidr: string): [string, number] | null {
@@ -136,11 +251,20 @@ export function buildRoutesFromProfile(profile: N2nProfile): ParsedRoute[] {
   const routes: ParsedRoute[] = [];
 
   if (profile.enableDefaultRoute && profile.defaultGateway.trim().length > 0) {
+    const gw4 = profile.defaultGateway.trim();
+    // 使用双半网段避免覆盖部分系统默认路由判断
     routes.push({
       address: '0.0.0.0',
-      prefixLength: 0,
+      prefixLength: 1,
       family: 1,
-      gateway: profile.defaultGateway.trim(),
+      gateway: gw4,
+      isDefaultRoute: true
+    });
+    routes.push({
+      address: '128.0.0.0',
+      prefixLength: 1,
+      family: 1,
+      gateway: gw4,
       isDefaultRoute: true
     });
     if (profile.defaultGateway6.trim().length > 0) {
@@ -153,7 +277,7 @@ export function buildRoutesFromProfile(profile: N2nProfile): ParsedRoute[] {
       });
     }
   } else {
-    const v4 = splitCidr(profile.ipv4);
+    const v4 = splitCidr(formatIpv4Cidr(profile));
     if (v4) {
       routes.push({
         address: v4[0],

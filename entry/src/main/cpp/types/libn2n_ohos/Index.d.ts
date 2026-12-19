@@ -3,11 +3,15 @@ export interface EdgeConfig {
   key?: string;
   cipher?: string;
   supernode: string;
+  supernode2?: string;
   ipv4?: string;
   ipv6?: string;
   defaultGateway?: string;
   defaultGateway6?: string;
   mac?: string;
+  ipFamily?: number;
+  localPort?: number;
+  traceLevel?: number;
   mtu?: number;
   enableMulticast?: boolean;
   enableCompress?: boolean;

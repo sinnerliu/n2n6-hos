@@ -14,6 +14,7 @@
 #define LOG_TAG "N2N6_OHOS"
 
 extern volatile int g_edge_running;
+extern int traceLevel;
 extern int n2n_edge_main(int argc, char *argv[]);
 
 static pthread_mutex_t g_runner_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -141,6 +142,24 @@ static void *edge_thread_entry(void *arg) {
     add_arg(argv, &argc, max_args, g_cfg.community);
     add_arg(argv, &argc, max_args, "-l");
     add_arg(argv, &argc, max_args, g_cfg.supernode);
+    if (g_cfg.supernode2[0] != '\0') {
+        add_arg(argv, &argc, max_args, "-l");
+        add_arg(argv, &argc, max_args, g_cfg.supernode2);
+    }
+
+    if (g_cfg.ip_family == 4) {
+        add_arg(argv, &argc, max_args, "-4");
+    } else if (g_cfg.ip_family == 6) {
+        add_arg(argv, &argc, max_args, "-6");
+    }
+
+    if (g_cfg.local_port > 0) {
+        snprintf(buf, sizeof(buf), "%d", g_cfg.local_port);
+        add_arg(argv, &argc, max_args, "-p");
+        add_arg(argv, &argc, max_args, buf);
+    }
+
+    traceLevel = g_cfg.trace_level;
 
     if (g_cfg.key[0] != '\0') {
         add_arg(argv, &argc, max_args, "-k");
@@ -204,12 +223,16 @@ static void *edge_thread_entry(void *arg) {
 
     char cmd_log[512];
     snprintf(cmd_log, sizeof(cmd_log),
-             "edge 参数: community=%s supernode=%s cipher=%s ipv4=%s ipv6=%s mtu=%d",
+             "edge 参数: community=%s sn=%s%s%s cipher=%s fam=%d port=%d ipv4=%s ipv6=%s mac=%s mtu=%d r=%d E=%d log=%d",
              g_cfg.community, g_cfg.supernode,
+             g_cfg.supernode2[0] ? "," : "",
+             g_cfg.supernode2[0] ? g_cfg.supernode2 : "",
              g_cfg.cipher[0] ? g_cfg.cipher : "cc20",
+             g_cfg.ip_family, g_cfg.local_port,
              g_cfg.ipv4[0] ? g_cfg.ipv4 : "-",
              g_cfg.ipv6[0] ? g_cfg.ipv6 : "-",
-             g_cfg.mtu);
+             g_cfg.mac[0] ? g_cfg.mac : "auto",
+             g_cfg.mtu, g_cfg.enable_routing, g_cfg.enable_multicast, g_cfg.trace_level);
     n2n_ohos_log(2, cmd_log);
     n2n_ohos_report_state("starting", "正在初始化 edge");
     g_edge_running = 1;
