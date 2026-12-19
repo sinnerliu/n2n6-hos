@@ -1,6 +1,7 @@
 import { vpnExtension } from '@kit.NetworkKit';
 import { common, Want } from '@kit.AbilityKit';
 import { commonEventManager, pasteboard, BusinessError } from '@kit.BasicServicesKit';
+import { notificationManager } from '@kit.NotificationKit';
 import {
   N2nProfile,
   CIPHER_OPTIONS,
@@ -14,7 +15,7 @@ import {
   getTraceLevelLabel
 } from '../model/N2nProfile';
 import { loadProfiles, saveProfiles } from '../model/ProfileStore';
-import { EVENT_VPN_STATE, EVENT_VPN_LOG } from '../vpnability/N2nVpnExtAbility';
+import { EVENT_VPN_STATE, EVENT_VPN_LOG, EVENT_VPN_STATS } from '../vpnability/N2nVpnExtAbility';
 
 const OHOS_BLUE = '#0A59F7';
 const OHOS_BLUE_SOFT = '#E5EEFF';
@@ -75,12 +76,20 @@ struct Index {
   @State logs: string[] = [];
   @State copyTip: string = '';
 
+  // 实时网速与累计流量
+  @State txSpeedText: string = '0 B/s';
+  @State rxSpeedText: string = '0 B/s';
+  @State txTotalText: string = '0 B';
+  @State rxTotalText: string = '0 B';
+
   private stateSubscriber: commonEventManager.CommonEventSubscriber | null = null;
   private logSubscriber: commonEventManager.CommonEventSubscriber | null = null;
+  private statsSubscriber: commonEventManager.CommonEventSubscriber | null = null;
 
   aboutToAppear(): void {
     this.initProfiles();
     this.subscribeEvents();
+    this.requestNotificationPermission();
   }
 
   aboutToDisappear(): void {
@@ -92,6 +101,48 @@ struct Index {
       commonEventManager.unsubscribe(this.logSubscriber, () => {});
       this.logSubscriber = null;
     }
+    if (this.statsSubscriber) {
+      commonEventManager.unsubscribe(this.statsSubscriber, () => {});
+      this.statsSubscriber = null;
+    }
+  }
+
+  private requestNotificationPermission(): void {
+    try {
+      const ctx = getContext(this) as common.UIAbilityContext;
+      notificationManager.isNotificationEnabled().then((enabled: boolean) => {
+        if (!enabled) {
+          notificationManager.requestEnableNotification(ctx).catch((_e: BusinessError) => {
+            // 用户拒绝时忽略
+          });
+        }
+      }).catch((_e: BusinessError) => {});
+    } catch (_err) {
+      // 忽略通知权限检查异常
+    }
+  }
+
+  private formatSpeed(bytesPerSec: number): string {
+    if (bytesPerSec < 1024) {
+      return `${Math.round(bytesPerSec)} B/s`;
+    }
+    if (bytesPerSec < 1024 * 1024) {
+      return `${(bytesPerSec / 1024).toFixed(1)} KB/s`;
+    }
+    return `${(bytesPerSec / (1024 * 1024)).toFixed(2)} MB/s`;
+  }
+
+  private formatBytes(bytes: number): string {
+    if (bytes < 1024) {
+      return `${Math.round(bytes)} B`;
+    }
+    if (bytes < 1024 * 1024) {
+      return `${(bytes / 1024).toFixed(1)} KB`;
+    }
+    if (bytes < 1024 * 1024 * 1024) {
+      return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    }
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   }
 
   private async initProfiles(): Promise<void> {
@@ -153,8 +204,27 @@ struct Index {
         } else {
           this.isConnected = false;
           this.statusText = '未连接';
+          this.txSpeedText = '0 B/s';
+          this.rxSpeedText = '0 B/s';
         }
         this.statusDetail = detail ?? '';
+      });
+    });
+
+    commonEventManager.createSubscriber({ events: [EVENT_VPN_STATS] }, (err: BusinessError, sub) => {
+      if (err || !sub) {
+        return;
+      }
+      this.statsSubscriber = sub;
+      commonEventManager.subscribe(sub, (_e: BusinessError, data) => {
+        const txSpeed = (data.parameters?.['txSpeed'] as number | undefined) ?? 0;
+        const rxSpeed = (data.parameters?.['rxSpeed'] as number | undefined) ?? 0;
+        const txTotal = (data.parameters?.['txTotal'] as number | undefined) ?? 0;
+        const rxTotal = (data.parameters?.['rxTotal'] as number | undefined) ?? 0;
+        this.txSpeedText = this.formatSpeed(txSpeed);
+        this.rxSpeedText = this.formatSpeed(rxSpeed);
+        this.txTotalText = this.formatBytes(txTotal);
+        this.rxTotalText = this.formatBytes(rxTotal);
       });
     });
 
@@ -376,7 +446,7 @@ struct Index {
       .width('100%')
       .padding({ left: 20, right: 20, top: 14, bottom: 4 })
 
-      // 鸿蒙卡片：大圆形电源开关 + 当前状态
+      // 鸿蒙卡片：大圆形电源开关 + 当前状态 + 实时网速
       Column({ space: 12 }) {
         Stack({ alignContent: Alignment.Center }) {
           // 外层光环
@@ -415,6 +485,40 @@ struct Index {
           .fontColor(OHOS_TEXT_SECONDARY)
           .textAlign(TextAlign.Center)
           .maxLines(2)
+
+        // 上传 / 下载实时速率栏
+        Row() {
+          Column({ space: 2 }) {
+            Text(`↑ ${this.txSpeedText}`)
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(OHOS_TEXT_PRIMARY)
+            Text(`上传 · 累计 ${this.txTotalText}`)
+              .fontSize(11)
+              .fontColor(OHOS_TEXT_SECONDARY)
+          }
+          .layoutWeight(1)
+
+          Divider()
+            .vertical(true)
+            .height(28)
+            .color('#E4E7EC')
+
+          Column({ space: 2 }) {
+            Text(`↓ ${this.rxSpeedText}`)
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(OHOS_TEXT_PRIMARY)
+            Text(`下载 · 累计 ${this.rxTotalText}`)
+              .fontSize(11)
+              .fontColor(OHOS_TEXT_SECONDARY)
+          }
+          .layoutWeight(1)
+        }
+        .width('100%')
+        .padding({ top: 10, bottom: 4 })
+        .backgroundColor('#F5F7FA')
+        .borderRadius(14)
       }
       .width('calc(100% - 32vp)')
       .padding({ top: 18, bottom: 18, left: 16, right: 16 })

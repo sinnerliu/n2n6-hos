@@ -1,6 +1,7 @@
 import { vpnExtension, VpnExtensionAbility } from '@kit.NetworkKit';
 import { Want } from '@kit.AbilityKit';
 import { commonEventManager, BusinessError } from '@kit.BasicServicesKit';
+import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import n2nNative from 'libn2n_ohos.so';
 import {
@@ -14,13 +15,32 @@ import {
 
 const DOMAIN = 0xFF00;
 const TAG = 'N2N6_VPN';
+const NOTIFY_ID = 2026;
 
 export const EVENT_VPN_STATE = 'com.sinnerliu.n2n6hos.VPN_STATE';
 export const EVENT_VPN_LOG = 'com.sinnerliu.n2n6hos.VPN_LOG';
+export const EVENT_VPN_STATS = 'com.sinnerliu.n2n6hos.VPN_STATS';
+
+function formatRate(bytesPerSec: number): string {
+  if (bytesPerSec < 1024) {
+    return `${Math.round(bytesPerSec)} B/s`;
+  }
+  if (bytesPerSec < 1024 * 1024) {
+    return `${(bytesPerSec / 1024).toFixed(1)} KB/s`;
+  }
+  return `${(bytesPerSec / (1024 * 1024)).toFixed(2)} MB/s`;
+}
 
 export default class N2nVpnExtAbility extends VpnExtensionAbility {
   private vpnConn: vpnExtension.VpnConnection | null = null;
   private tunFd: number = -1;
+  private statsTimer: number = -1;
+  private lastTxBytes: number = 0;
+  private lastRxBytes: number = 0;
+  private lastStatsTime: number = 0;
+  private tickCount: number = 0;
+  private currentProfileName: string = '默认配置';
+  private currentVirtualIp: string = '';
 
   onCreate(want: Want): void {
     hilog.info(DOMAIN, TAG, 'N2nVpnExtAbility onCreate');
@@ -60,10 +80,88 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
     });
   }
 
+  private emitStats(txSpeed: number, rxSpeed: number, txTotal: number, rxTotal: number): void {
+    commonEventManager.publish(EVENT_VPN_STATS, {
+      parameters: {
+        txSpeed: txSpeed,
+        rxSpeed: rxSpeed,
+        txTotal: txTotal,
+        rxTotal: rxTotal
+      }
+    }, (_err: BusinessError) => {
+      // 忽略统计广播异常
+    });
+  }
+
+  private publishRunningNotification(txSpeed: number, rxSpeed: number): void {
+    const req: notificationManager.NotificationRequest = {
+      id: NOTIFY_ID,
+      slotType: notificationManager.SlotType.SERVICE_INFORMATION,
+      isOngoing: true,
+      content: {
+        notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
+        normal: {
+          title: `n2n6 运行中 · ${this.currentProfileName}`,
+          text: `↑ ${formatRate(txSpeed)}   ↓ ${formatRate(rxSpeed)}`,
+          additionalText: this.currentVirtualIp
+        }
+      }
+    };
+    notificationManager.publish(req).catch((err: BusinessError) => {
+      hilog.warn(DOMAIN, TAG, '发布运行通知失败: %{public}d %{public}s', err.code, err.message);
+    });
+  }
+
+  private cancelRunningNotification(): void {
+    notificationManager.cancel(NOTIFY_ID).catch((err: BusinessError) => {
+      hilog.warn(DOMAIN, TAG, '取消运行通知失败: %{public}d', err.code);
+    });
+  }
+
+  private startStatsLoop(): void {
+    this.stopStatsLoop();
+    this.lastTxBytes = 0;
+    this.lastRxBytes = 0;
+    this.lastStatsTime = Date.now();
+    this.tickCount = 0;
+
+    this.publishRunningNotification(0, 0);
+
+    this.statsTimer = setInterval(() => {
+      const now = Date.now();
+      const dt = Math.max(0.2, (now - this.lastStatsTime) / 1000);
+      const s = n2nNative.getStats();
+      const txSpeed = Math.max(0, (s.txBytes - this.lastTxBytes) / dt);
+      const rxSpeed = Math.max(0, (s.rxBytes - this.lastRxBytes) / dt);
+
+      this.lastTxBytes = s.txBytes;
+      this.lastRxBytes = s.rxBytes;
+      this.lastStatsTime = now;
+      this.tickCount++;
+
+      this.emitStats(txSpeed, rxSpeed, s.txBytes, s.rxBytes);
+
+      // 每 3 秒更新一次通知栏，兼顾保活提示与省电
+      if (this.tickCount % 3 === 0) {
+        this.publishRunningNotification(txSpeed, rxSpeed);
+      }
+    }, 1000);
+  }
+
+  private stopStatsLoop(): void {
+    if (this.statsTimer !== -1) {
+      clearInterval(this.statsTimer);
+      this.statsTimer = -1;
+    }
+  }
+
   private startVpn(profile: N2nProfile): void {
     this.vpnConn = vpnExtension.createVpnConnection(this.context);
 
     const ipv4Cidr = formatIpv4Cidr(profile);
+    this.currentProfileName = profile.name || '默认配置';
+    this.currentVirtualIp = ipv4Cidr || profile.ipv6 || '';
+
     const addresses: vpnExtension.LinkAddress[] = [];
     const v4 = splitCidr(ipv4Cidr);
     if (v4) {
@@ -178,6 +276,12 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
           },
           onStateChange: (state: string, detail: string): void => {
             this.emitState(state, detail);
+            if (state === 'running') {
+              this.startStatsLoop();
+            } else if (state === 'stopped' || state === 'error') {
+              this.stopStatsLoop();
+              this.cancelRunningNotification();
+            }
           }
         }
       );
@@ -193,6 +297,8 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
 
   onDestroy(): void {
     hilog.info(DOMAIN, TAG, 'N2nVpnExtAbility onDestroy');
+    this.stopStatsLoop();
+    this.cancelRunningNotification();
     n2nNative.stopEdge();
     if (this.vpnConn) {
       this.vpnConn.destroy().catch((err: BusinessError) => {
@@ -201,6 +307,7 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
       this.vpnConn = null;
     }
     this.tunFd = -1;
+    this.emitStats(0, 0, 0, 0);
     this.emitState('stopped', '已断开连接');
   }
 }
