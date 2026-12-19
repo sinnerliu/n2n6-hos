@@ -2,6 +2,7 @@ import { vpnExtension } from '@kit.NetworkKit';
 import { common, Want } from '@kit.AbilityKit';
 import { commonEventManager, pasteboard, BusinessError } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
+import { picker, fileIo as fs } from '@kit.CoreFileKit';
 import {
   N2nProfile,
   CIPHER_OPTIONS,
@@ -169,6 +170,7 @@ struct Index {
   @State isConnected: boolean = false;
   @State logs: string[] = [];
   @State copyTip: string = '';
+  @State exportTip: string = '';
   @State showLogCard: boolean = true;
 
   // 实时网速与流量
@@ -519,6 +521,107 @@ struct Index {
       this.activeProfileId = next[0].id;
     }
     this.persistProfiles();
+  }
+
+  private buildEdgeConfText(profile: N2nProfile): string {
+    const lines: string[] = [];
+    const cipherOpt = getCipherOption(profile.cipher);
+    lines.push(`# n2n6 配置文件: ${profile.name}`);
+    lines.push('-f');
+    lines.push(`-c=${profile.community}`);
+    if (profile.key.length > 0) {
+      lines.push(`-k=${profile.key}`);
+    }
+    lines.push(`-A=${cipherOpt.flag.replace('-A', '')}`);
+    lines.push(`-l=${profile.supernode}`);
+    if (profile.supernode2.trim().length > 0) {
+      lines.push(`-l=${profile.supernode2.trim()}`);
+    }
+    const ipv4Cidr = formatIpv4Cidr(profile);
+    if (ipv4Cidr.length > 0) {
+      if (ipv4Cidr === 'dhcp') {
+        lines.push('-a=dhcp:0.0.0.0');
+      } else {
+        lines.push(`-a=static:${ipv4Cidr}`);
+      }
+    }
+    if (profile.ipv6.trim().length > 0) {
+      lines.push(`-y=${profile.ipv6.trim()}`);
+    }
+    if (profile.mac.trim().length > 0) {
+      lines.push(`-m=${profile.mac.trim()}`);
+    }
+    lines.push(`-M=${profile.mtu > 0 ? profile.mtu : 1290}`);
+    if (profile.localPort > 0) {
+      lines.push(`-p=${profile.localPort}`);
+    }
+    if (profile.ipFamily === 4) {
+      lines.push('-4');
+    } else if (profile.ipFamily === 6) {
+      lines.push('-6');
+    }
+    if (profile.enableRouting) {
+      lines.push('-r');
+    }
+    if (profile.enableMulticast) {
+      lines.push('-E');
+    }
+    if (profile.defaultGateway.trim().length > 0 && profile.enableDefaultRoute) {
+      lines.push(`-R=0.0.0.0/1,${profile.defaultGateway.trim()}`);
+      lines.push(`-R=128.0.0.0/1,${profile.defaultGateway.trim()}`);
+    }
+    const customLines = profile.customRoutes.split('\n');
+    for (let i = 0; i < customLines.length; i++) {
+      const raw = customLines[i].trim();
+      if (!raw || raw.startsWith('#')) {
+        continue;
+      }
+      const viaParts = raw.split(/\s+via\s+/i);
+      const cidr = viaParts[0].trim();
+      const gw = viaParts.length > 1 ? viaParts[1].trim() : profile.defaultGateway.trim();
+      if (cidr.length > 0 && gw.length > 0) {
+        lines.push(`-R=${cidr},${gw}`);
+      }
+    }
+    return lines.join('\n') + '\n';
+  }
+
+  private showExportTip(msg: string): void {
+    this.exportTip = msg;
+    setTimeout(() => {
+      this.exportTip = '';
+    }, 2500);
+  }
+
+  private async exportProfileToFile(profile: N2nProfile): Promise<void> {
+    const content = this.buildEdgeConfText(profile);
+    const safeName = (profile.name || 'n2n6').replace(/[\\/:*?"<>|\s]+/g, '_');
+    const fileName = `${safeName}.conf`;
+
+    try {
+      const ctx = getContext(this) as common.UIAbilityContext;
+      const docPicker = new picker.DocumentViewPicker(ctx);
+      const saveOpt = new picker.DocumentSaveOptions();
+      saveOpt.newFileNames = [fileName];
+      saveOpt.fileSuffixChoices = ['.conf', '.txt'];
+
+      const uris = await docPicker.save(saveOpt);
+      if (uris && uris.length > 0) {
+        const file = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+        fs.writeSync(file.fd, content);
+        fs.closeSync(file);
+        this.showExportTip(`已导出 ${fileName}`);
+      }
+    } catch (_err) {
+      // 文件选择器不可用或失败时回退为复制到剪贴板
+      try {
+        const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, content);
+        pasteboard.getSystemPasteboard().setData(data);
+        this.showExportTip('已复制配置文本到剪贴板');
+      } catch (_e2) {
+        this.showExportTip('导出失败');
+      }
+    }
   }
 
   private copyLogs(): void {
@@ -872,6 +975,7 @@ struct Index {
                 .alignItems(HorizontalAlign.Start)
                 .width('100%')
               }
+              .align(Alignment.Top)
               .height(160)
               .width('100%')
               .padding(10)
@@ -886,6 +990,7 @@ struct Index {
         }
         .padding({ left: 16, right: 16, bottom: 12 })
       }
+      .align(Alignment.Top)
       .layoutWeight(1)
 
       // 最底部固定一行：单手操作大按钮（连接 / 停止连接）
@@ -1042,6 +1147,7 @@ struct Index {
           }
           .padding({ left: 16, right: 16, bottom: 20 })
         }
+        .align(Alignment.Top)
         .layoutWeight(1)
       }
     }
@@ -1334,6 +1440,7 @@ struct Index {
         }
         .padding({ left: 16, right: 16, bottom: 24 })
       }
+      .align(Alignment.Top)
       .layoutWeight(1)
     }
     .width('100%')
@@ -1364,6 +1471,16 @@ struct Index {
         .width('100%')
         .padding({ left: 20, right: 20, top: 14, bottom: 4 })
 
+        if (this.exportTip.length > 0) {
+          Text(this.exportTip)
+            .fontSize(12)
+            .fontColor(OHOS_BLUE)
+            .width('calc(100% - 32vp)')
+            .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+            .backgroundColor(OHOS_BLUE_SOFT)
+            .borderRadius(10)
+        }
+
         Scroll() {
           Column({ space: 12 }) {
             ForEach(this.profiles, (item: N2nProfile) => {
@@ -1393,7 +1510,14 @@ struct Index {
                   .layoutWeight(1)
                   .onClick(() => this.selectProfile(item.id))
 
-                  Row({ space: 8 }) {
+                  Row({ space: 6 }) {
+                    Button('导出')
+                      .height(30)
+                      .fontSize(12)
+                      .fontColor('#027A48')
+                      .backgroundColor('#ECFDF3')
+                      .borderRadius(15)
+                      .onClick(() => { this.exportProfileToFile(item); })
                     Button('编辑')
                       .height(30)
                       .fontSize(12)
@@ -1435,10 +1559,12 @@ struct Index {
           }
           .padding({ left: 16, right: 16, bottom: 20 })
         }
+        .align(Alignment.Top)
         .layoutWeight(1)
       }
       .width('100%')
       .height('100%')
+      .justifyContent(FlexAlign.Start)
       .backgroundColor(OHOS_BG)
     }
   }
