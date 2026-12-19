@@ -116,6 +116,11 @@ void tuntap_prewarm_gateways(const tuntap_dev *device) {
         int rlen = build_arp_request(req, device, g_default_gw4);
         enqueue_ctrl_frame(req, rlen);
         sent[sent_count++] = g_default_gw4;
+        char gwbuf[INET_ADDRSTRLEN] = {0};
+        char msg[128];
+        inet_ntop(AF_INET, &g_default_gw4, gwbuf, sizeof(gwbuf));
+        snprintf(msg, sizeof(msg), "[tun2tap] 预热默认网关 ARP: %s", gwbuf);
+        n2n_ohos_log(2, msg);
     }
 
     for (int i = 0; i < g_routes4_count; i++) {
@@ -135,6 +140,11 @@ void tuntap_prewarm_gateways(const tuntap_dev *device) {
             int rlen = build_arp_request(req, device, gw);
             enqueue_ctrl_frame(req, rlen);
             sent[sent_count++] = gw;
+            char gwbuf[INET_ADDRSTRLEN] = {0};
+            char msg[128];
+            inet_ntop(AF_INET, &gw, gwbuf, sizeof(gwbuf));
+            snprintf(msg, sizeof(msg), "[tun2tap] 预热路由网关 ARP: %s", gwbuf);
+            n2n_ohos_log(2, msg);
         }
     }
 }
@@ -161,8 +171,17 @@ static void arp_update(uint32_t ip_net, const uint8_t mac[6]) {
     int oldest_idx = 0;
     for (int i = 0; i < ARP_CACHE_SIZE; i++) {
         if (g_arp_cache[i].valid && g_arp_cache[i].ip == ip_net) {
+            int changed = memcmp(g_arp_cache[i].mac, mac, 6) != 0;
             memcpy(g_arp_cache[i].mac, mac, 6);
             g_arp_cache[i].updated = now;
+            if (changed) {
+                char ipbuf[INET_ADDRSTRLEN] = {0};
+                char msg[160];
+                inet_ntop(AF_INET, &ip_net, ipbuf, sizeof(ipbuf));
+                snprintf(msg, sizeof(msg), "[tun2tap] ARP 更新 %s -> %02x:%02x:%02x:%02x:%02x:%02x",
+                         ipbuf, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+                n2n_ohos_log(2, msg);
+            }
             return;
         }
         if (!g_arp_cache[i].valid && free_idx < 0) {
@@ -177,6 +196,23 @@ static void arp_update(uint32_t ip_net, const uint8_t mac[6]) {
     g_arp_cache[idx].ip = ip_net;
     memcpy(g_arp_cache[idx].mac, mac, 6);
     g_arp_cache[idx].updated = now;
+
+    if ((g_has_default_gw4 && ip_net == g_default_gw4) || g_routes4_count > 0) {
+        int is_gw = (g_has_default_gw4 && ip_net == g_default_gw4);
+        for (int i = 0; !is_gw && i < g_routes4_count; i++) {
+            if (g_routes4[i].valid && g_routes4[i].gw == ip_net) {
+                is_gw = 1;
+            }
+        }
+        if (is_gw) {
+            char ipbuf[INET_ADDRSTRLEN] = {0};
+            char msg[160];
+            inet_ntop(AF_INET, &ip_net, ipbuf, sizeof(ipbuf));
+            snprintf(msg, sizeof(msg), "[tun2tap] ARP 已学到网关 %s -> %02x:%02x:%02x:%02x:%02x:%02x",
+                     ipbuf, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+            n2n_ohos_log(2, msg);
+        }
+    }
 }
 
 static int arp_lookup(uint32_t ip_net, uint8_t out_mac[6]) {
@@ -446,6 +482,20 @@ int tuntap_open(tuntap_dev *device, struct tuntap_config *config) {
         }
     }
     parse_custom_routes4(ocfg ? ocfg->routes : NULL);
+    {
+        char msg[192];
+        char ipbuf[INET_ADDRSTRLEN] = {0};
+        char gwbuf[INET_ADDRSTRLEN] = {0};
+        inet_ntop(AF_INET, &config->ip_addr, ipbuf, sizeof(ipbuf));
+        if (g_has_default_gw4) {
+            inet_ntop(AF_INET, &g_default_gw4, gwbuf, sizeof(gwbuf));
+        } else {
+            strncpy(gwbuf, "-", sizeof(gwbuf));
+        }
+        snprintf(msg, sizeof(msg), "[tun2tap] 初始化: ip=%s/%u default_gw=%s routes=%d",
+                 ipbuf, config->ip_prefixlen, gwbuf, g_routes4_count);
+        n2n_ohos_log(2, msg);
+    }
 
     int flags = fcntl(tun_fd, F_GETFL, 0);
     if (flags >= 0) {
@@ -506,19 +556,38 @@ ssize_t tuntap_read(struct tuntap_dev *tuntap, unsigned char *buf, size_t len) {
         memcpy(&dst_ip, ip_buf + 16, 4);
 
         uint32_t next_hop = dst_ip;
+        int via_route = 0;
         if (tuntap->ip_addr != 0 && !is_same_ipv4_subnet(tuntap->ip_addr, dst_ip, tuntap->ip_prefixlen)) {
             uint32_t route_gw = 0;
             if (lookup_route4_gw(dst_ip, &route_gw)) {
                 next_hop = route_gw;
+                via_route = 1;
             } else if (g_has_default_gw4) {
                 next_hop = g_default_gw4;
+                via_route = 1;
             }
         }
 
-        if (!arp_lookup(next_hop, dst_mac)) {
+        int arp_hit = arp_lookup(next_hop, dst_mac);
+        if (!arp_hit) {
             /* 未知目标 MAC：限速发 ARP Request（由 edge 主循环 0ms 立即冲刷队列） */
             arp_probe_once_per_sec(tuntap, next_hop);
             memcpy(dst_mac, BROADCAST_MAC, 6);
+        }
+        if (via_route) {
+            static time_t last_route_log = 0;
+            time_t now = time(NULL);
+            if (now - last_route_log >= 5) {
+                last_route_log = now;
+                char dstbuf[INET_ADDRSTRLEN] = {0};
+                char nhbuf[INET_ADDRSTRLEN] = {0};
+                char msg[192];
+                inet_ntop(AF_INET, &dst_ip, dstbuf, sizeof(dstbuf));
+                inet_ntop(AF_INET, &next_hop, nhbuf, sizeof(nhbuf));
+                snprintf(msg, sizeof(msg), "[tun2tap] 路由发包 dst=%s -> next_hop=%s (arp=%s)",
+                         dstbuf, nhbuf, arp_hit ? "HIT" : "MISS");
+                n2n_ohos_log(2, msg);
+            }
         }
 
         memcpy(buf, dst_mac, 6);
@@ -593,7 +662,10 @@ ssize_t tuntap_write(struct tuntap_dev *tuntap, unsigned char *buf, size_t len) 
     if (eth_type == ETH_TYPE_IPV4 && payload_len >= 20) {
         uint32_t src_ip;
         memcpy(&src_ip, payload + 12, 4);
-        arp_update(src_ip, src_mac);
+        /* 仅用同子网 IP 更新 ARP 缓存，防止经网关转发的子网外 IP 冲爆并淘汰网关表项 */
+        if (tuntap->ip_addr != 0 && is_same_ipv4_subnet(tuntap->ip_addr, src_ip, tuntap->ip_prefixlen)) {
+            arp_update(src_ip, src_mac);
+        }
         (void)write(tuntap->fd, payload, (size_t)payload_len);
         return len;
     }
