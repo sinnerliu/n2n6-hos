@@ -792,22 +792,6 @@ struct Index {
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor(OHOS_TEXT_PRIMARY)
-        Row({ space: 5 }) {
-          Row()
-            .width(7)
-            .height(7)
-            .borderRadius(4)
-            .backgroundColor(this.isConnected ? OHOS_GREEN : '#98A2B3')
-          Text(this.isConnected ? `${this.statusText} · ${this.uptimeText}` : this.statusText)
-            .fontSize(12)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.isConnected ? '#027A48' : OHOS_TEXT_SECONDARY)
-        }
-        .padding({ left: 9, right: 10, top: 4, bottom: 4 })
-        .backgroundColor(this.isConnected ? '#ECFDF3' : '#E5E7EB')
-        .borderRadius(12)
-        .margin({ left: 10 })
-
         Blank()
       }
       .width('100%')
