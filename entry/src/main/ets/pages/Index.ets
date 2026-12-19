@@ -715,14 +715,6 @@ struct Index {
         .margin({ left: 10 })
 
         Blank()
-        Text('+ 新建')
-          .fontSize(14)
-          .fontColor(OHOS_BLUE)
-          .fontWeight(FontWeight.Medium)
-          .onClick(() => {
-            this.currentTab = 3;
-            this.openEditor(null);
-          })
       }
       .width('100%')
       .padding({ left: 20, right: 20, top: 14, bottom: 8 })
