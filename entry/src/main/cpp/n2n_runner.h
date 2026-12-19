@@ -22,6 +22,7 @@ typedef struct n2n_ohos_config {
     char ipv6[96];        /* 例如 fd00::10/64 或空 */
     char default_gw4[64]; /* 默认 IPv4 网关（可选） */
     char default_gw6[96]; /* 默认 IPv6 网关（可选） */
+    char routes[512];     /* 自定义路由表：cidr,gw;cidr,gw */
     char mac[32];         /* 可选固定 MAC */
     int ip_family;        /* 0: 自动, 4: IPv4, 6: IPv6 */
     int local_port;       /* 0: 随机端口 */

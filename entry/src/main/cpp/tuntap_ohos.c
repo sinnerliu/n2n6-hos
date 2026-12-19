@@ -56,6 +56,17 @@ static int g_has_default_gw4 = 0;
 static uint8_t g_default_gw6[16];
 static int g_has_default_gw6 = 0;
 
+#define MAX_CUSTOM_ROUTES 32
+struct custom_route4 {
+    int valid;
+    uint32_t net;      /* network byte order */
+    uint32_t mask;     /* network byte order */
+    uint8_t prefixlen;
+    uint32_t gw;       /* network byte order */
+};
+static struct custom_route4 g_routes4[MAX_CUSTOM_ROUTES];
+static int g_routes4_count = 0;
+
 static const uint8_t BROADCAST_MAC[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 
 static void enqueue_ctrl_frame(const uint8_t *frame, int len) {
@@ -167,6 +178,65 @@ static uint32_t prefix_to_mask_net(uint8_t prefixlen) {
 static int is_same_ipv4_subnet(uint32_t a, uint32_t b, uint8_t prefixlen) {
     uint32_t mask = prefix_to_mask_net(prefixlen);
     return (a & mask) == (b & mask);
+}
+
+static void parse_custom_routes4(const char *spec) {
+    g_routes4_count = 0;
+    memset(g_routes4, 0, sizeof(g_routes4));
+    if (!spec || spec[0] == '\0') {
+        return;
+    }
+    char buf[512];
+    strncpy(buf, spec, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+
+    char *saveptr = NULL;
+    char *item = strtok_r(buf, ";", &saveptr);
+    while (item && g_routes4_count < MAX_CUSTOM_ROUTES) {
+        char *comma = strchr(item, ',');
+        char *slash = strchr(item, '/');
+        if (comma && slash && slash < comma) {
+            *comma = '\0';
+            *slash = '\0';
+            const char *net_str = item;
+            const char *plen_str = slash + 1;
+            const char *gw_str = comma + 1;
+            struct in_addr net_addr, gw_addr;
+            if (inet_pton(AF_INET, net_str, &net_addr) == 1 &&
+                inet_pton(AF_INET, gw_str, &gw_addr) == 1) {
+                int plen = atoi(plen_str);
+                if (plen >= 0 && plen <= 32) {
+                    uint32_t mask = prefix_to_mask_net((uint8_t)plen);
+                    struct custom_route4 *r = &g_routes4[g_routes4_count++];
+                    r->valid = 1;
+                    r->net = net_addr.s_addr & mask;
+                    r->mask = mask;
+                    r->prefixlen = (uint8_t)plen;
+                    r->gw = gw_addr.s_addr;
+                }
+            }
+        }
+        item = strtok_r(NULL, ";", &saveptr);
+    }
+}
+
+static int lookup_route4_gw(uint32_t dst_ip, uint32_t *out_gw) {
+    int best_plen = -1;
+    uint32_t best_gw = 0;
+    for (int i = 0; i < g_routes4_count; i++) {
+        struct custom_route4 *r = &g_routes4[i];
+        if (r->valid && (dst_ip & r->mask) == r->net) {
+            if ((int)r->prefixlen > best_plen) {
+                best_plen = (int)r->prefixlen;
+                best_gw = r->gw;
+            }
+        }
+    }
+    if (best_plen >= 0) {
+        *out_gw = best_gw;
+        return 1;
+    }
+    return 0;
 }
 
 static int build_arp_request(uint8_t *buf, const tuntap_dev *device, uint32_t target_ip_net) {
@@ -317,6 +387,7 @@ int tuntap_open(tuntap_dev *device, struct tuntap_config *config) {
             g_has_default_gw6 = 1;
         }
     }
+    parse_custom_routes4(ocfg ? ocfg->routes : NULL);
 
     int flags = fcntl(tun_fd, F_GETFL, 0);
     if (flags >= 0) {
@@ -378,7 +449,10 @@ ssize_t tuntap_read(struct tuntap_dev *tuntap, unsigned char *buf, size_t len) {
 
         uint32_t next_hop = dst_ip;
         if (tuntap->ip_addr != 0 && !is_same_ipv4_subnet(tuntap->ip_addr, dst_ip, tuntap->ip_prefixlen)) {
-            if (g_has_default_gw4) {
+            uint32_t route_gw = 0;
+            if (lookup_route4_gw(dst_ip, &route_gw)) {
+                next_hop = route_gw;
+            } else if (g_has_default_gw4) {
                 next_hop = g_default_gw4;
             }
         }

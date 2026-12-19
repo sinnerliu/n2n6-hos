@@ -256,6 +256,26 @@ export function splitCidr(cidr: string): [string, number] | null {
   return [addr, prefix];
 }
 
+export function normalizeIpv4Network(ip: string, prefix: number): string {
+  const parts = ip.trim().split('.');
+  if (parts.length !== 4) {
+    return ip.trim();
+  }
+  const octets: number[] = [0, 0, 0, 0];
+  for (let i = 0; i < 4; i++) {
+    const v = Number.parseInt(parts[i], 10);
+    if (Number.isNaN(v) || v < 0 || v > 255) {
+      return ip.trim();
+    }
+    octets[i] = v;
+  }
+  const p = Math.max(0, Math.min(32, prefix));
+  const mask = p === 0 ? 0 : (0xFFFFFFFF << (32 - p)) >>> 0;
+  const addrNum = (((octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>> 0);
+  const netNum = (addrNum & mask) >>> 0;
+  return `${(netNum >>> 24) & 0xFF}.${(netNum >>> 16) & 0xFF}.${(netNum >>> 8) & 0xFF}.${netNum & 0xFF}`;
+}
+
 export function buildRoutesFromProfile(profile: N2nProfile): ParsedRoute[] {
   const routes: ParsedRoute[] = [];
 
@@ -289,7 +309,7 @@ export function buildRoutesFromProfile(profile: N2nProfile): ParsedRoute[] {
     const v4 = splitCidr(formatIpv4Cidr(profile));
     if (v4) {
       routes.push({
-        address: v4[0],
+        address: normalizeIpv4Network(v4[0], v4[1]),
         prefixLength: v4[1],
         family: 1,
         gateway: profile.defaultGateway.trim(),
@@ -325,7 +345,7 @@ export function buildRoutesFromProfile(profile: N2nProfile): ParsedRoute[] {
     const customGw = viaParts.length > 1 ? viaParts[1].trim() : '';
     const fallbackGw = isV6 ? profile.defaultGateway6.trim() : profile.defaultGateway.trim();
     routes.push({
-      address: parsed[0],
+      address: isV6 ? parsed[0] : normalizeIpv4Network(parsed[0], parsed[1]),
       prefixLength: parsed[1],
       family: isV6 ? 2 : 1,
       gateway: customGw.length > 0 ? customGw : fallbackGw,

@@ -239,6 +239,7 @@ static napi_value StartEdge(napi_env env, napi_callback_info info) {
     CopyStr(cfg.ipv6, sizeof(cfg.ipv6), GetStringProp(env, args[0], "ipv6"));
     CopyStr(cfg.default_gw4, sizeof(cfg.default_gw4), GetStringProp(env, args[0], "defaultGateway"));
     CopyStr(cfg.default_gw6, sizeof(cfg.default_gw6), GetStringProp(env, args[0], "defaultGateway6"));
+    CopyStr(cfg.routes, sizeof(cfg.routes), GetStringProp(env, args[0], "routes"));
     CopyStr(cfg.mac, sizeof(cfg.mac), GetStringProp(env, args[0], "mac"));
     cfg.ip_family = GetIntProp(env, args[0], "ipFamily", 0);
     cfg.local_port = GetIntProp(env, args[0], "localPort", 0);

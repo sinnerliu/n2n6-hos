@@ -8,6 +8,7 @@ export interface EdgeConfig {
   ipv6?: string;
   defaultGateway?: string;
   defaultGateway6?: string;
+  routes?: string;
   mac?: string;
   ipFamily?: number;
   localPort?: number;

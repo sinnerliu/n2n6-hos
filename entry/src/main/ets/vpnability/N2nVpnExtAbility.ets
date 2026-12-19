@@ -86,20 +86,35 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
     }
 
     const parsedRoutes = buildRoutesFromProfile(profile);
+    // 鸿蒙内核 RouteInfo 的 gateway 置空并设 hasGateway: false，确保所有匹配网段都稳定进入 vpn-tun；
+    // 真正的 n2n 下一跳网关（含自定义子网 via 网关）通过 routes 参数传递给用户态 tuntap_ohos.c 处理。
     const routes: vpnExtension.RouteInfo[] = parsedRoutes.map((r) => {
-      const hasGw = r.gateway.length > 0;
       const info: vpnExtension.RouteInfo = {
         interface: 'vpn-tun',
         destination: {
           address: { address: r.address, family: r.family },
           prefixLength: r.prefixLength
         },
-        gateway: { address: hasGw ? r.gateway : (r.family === 2 ? '::' : '0.0.0.0'), family: r.family },
-        hasGateway: hasGw,
+        gateway: { address: r.family === 2 ? '::' : '0.0.0.0', family: r.family },
+        hasGateway: false,
         isDefaultRoute: r.isDefaultRoute
       };
       return info;
     });
+
+    const routeSpecList: string[] = [];
+    const routeLogList: string[] = [];
+    for (let i = 0; i < parsedRoutes.length; i++) {
+      const r = parsedRoutes[i];
+      if (r.gateway.length > 0) {
+        routeSpecList.push(`${r.address}/${r.prefixLength},${r.gateway}`);
+        routeLogList.push(`${r.address}/${r.prefixLength} -> ${r.gateway}`);
+      } else {
+        routeLogList.push(`${r.address}/${r.prefixLength} -> tun`);
+      }
+    }
+    const routeSpecs = routeSpecList.join(';');
+    this.emitLog(2, `下发 VPN 路由(${routes.length}): ${routeLogList.join(', ') || '无'}`);
 
     const dnsList: string[] = [];
     if (profile.dnsServer.trim().length > 0) {
@@ -135,6 +150,7 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
           ipv6: profile.ipv6,
           defaultGateway: profile.defaultGateway,
           defaultGateway6: profile.defaultGateway6,
+          routes: routeSpecs,
           mac: profile.mac,
           ipFamily: profile.ipFamily,
           localPort: profile.localPort,
