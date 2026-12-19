@@ -55,6 +55,7 @@ static uint32_t g_default_gw4 = 0; /* network byte order */
 static int g_has_default_gw4 = 0;
 static uint8_t g_default_gw6[16];
 static int g_has_default_gw6 = 0;
+static int g_gw_prewarmed = 0;
 
 #define MAX_CUSTOM_ROUTES 32
 struct custom_route4 {
@@ -80,6 +81,62 @@ static void enqueue_ctrl_frame(const uint8_t *frame, int len) {
     memcpy(g_ctrl_queue[g_ctrl_tail].data, frame, (size_t)len);
     g_ctrl_queue[g_ctrl_tail].len = len;
     g_ctrl_tail = next;
+}
+
+int tuntap_has_pending_ctrl(void) {
+    return (g_ctrl_head != g_ctrl_tail) ? 1 : 0;
+}
+
+static int build_arp_request(uint8_t *buf, const tuntap_dev *device, uint32_t target_ip_net);
+
+static void arp_probe_once_per_sec(const tuntap_dev *tuntap, uint32_t target_ip_net) {
+    static uint32_t last_ip = 0;
+    static time_t last_time = 0;
+    time_t now = time(NULL);
+    if (last_ip == target_ip_net && (now - last_time) < 1) {
+        return;
+    }
+    last_ip = target_ip_net;
+    last_time = now;
+    uint8_t req[64];
+    int req_len = build_arp_request(req, tuntap, target_ip_net);
+    enqueue_ctrl_frame(req, req_len);
+}
+
+void tuntap_prewarm_gateways(const tuntap_dev *device) {
+    if (!device || device->ip_addr == 0 || g_gw_prewarmed) {
+        return;
+    }
+    g_gw_prewarmed = 1;
+    uint32_t sent[MAX_CUSTOM_ROUTES + 1];
+    int sent_count = 0;
+
+    if (g_has_default_gw4 && g_default_gw4 != 0) {
+        uint8_t req[64];
+        int rlen = build_arp_request(req, device, g_default_gw4);
+        enqueue_ctrl_frame(req, rlen);
+        sent[sent_count++] = g_default_gw4;
+    }
+
+    for (int i = 0; i < g_routes4_count; i++) {
+        if (!g_routes4[i].valid || g_routes4[i].gw == 0) {
+            continue;
+        }
+        uint32_t gw = g_routes4[i].gw;
+        int dup = 0;
+        for (int j = 0; j < sent_count; j++) {
+            if (sent[j] == gw) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup && sent_count < MAX_CUSTOM_ROUTES + 1) {
+            uint8_t req[64];
+            int rlen = build_arp_request(req, device, gw);
+            enqueue_ctrl_frame(req, rlen);
+            sent[sent_count++] = gw;
+        }
+    }
 }
 
 static int dequeue_ctrl_frame(uint8_t *out, int out_max) {
@@ -371,6 +428,7 @@ int tuntap_open(tuntap_dev *device, struct tuntap_config *config) {
     memset(g_arp_cache, 0, sizeof(g_arp_cache));
     memset(g_ndp_cache, 0, sizeof(g_ndp_cache));
     g_ctrl_head = g_ctrl_tail = 0;
+    g_gw_prewarmed = 0;
 
     const n2n_ohos_config_t *ocfg = n2n_ohos_get_config();
     g_has_default_gw4 = 0;
@@ -458,10 +516,8 @@ ssize_t tuntap_read(struct tuntap_dev *tuntap, unsigned char *buf, size_t len) {
         }
 
         if (!arp_lookup(next_hop, dst_mac)) {
-            /* 未知目标 MAC：先发出 ARP Request，当前包先广播占位避免首包丢弃 */
-            uint8_t req[64];
-            int req_len = build_arp_request(req, tuntap, next_hop);
-            enqueue_ctrl_frame(req, req_len);
+            /* 未知目标 MAC：限速发 ARP Request（由 edge 主循环 0ms 立即冲刷队列） */
+            arp_probe_once_per_sec(tuntap, next_hop);
             memcpy(dst_mac, BROADCAST_MAC, 6);
         }
 

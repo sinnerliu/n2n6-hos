@@ -44,6 +44,8 @@
 #ifdef __OHOS__
 extern int n2n_ohos_get_wake_fd(void);
 extern void n2n_ohos_report_state(const char *state, const char *detail);
+extern int tuntap_has_pending_ctrl(void);
+extern void tuntap_prewarm_gateways(const tuntap_dev *device);
 #endif
 
 #ifdef _WIN32
@@ -5358,6 +5360,12 @@ static int run_loop(n2n_edge_t * eee )
 #endif
 
         wait_time.tv_sec = SOCKET_TIMEOUT_INTERVAL_SECS; wait_time.tv_usec = 0;
+#ifdef __OHOS__
+        if (tuntap_has_pending_ctrl()) {
+            wait_time.tv_sec = 0;
+            wait_time.tv_usec = 0;
+        }
+#endif
 
         rc = select(max_sock+1, &socket_mask, NULL, NULL, &wait_time);
         nowTime=n2n_now();
@@ -5454,8 +5462,21 @@ static int run_loop(n2n_edge_t * eee )
 
         if (eee->device.ip_addr != 0 && eee->sn_ack_count > 0 && !eee->subnet_scanned) {
             scan_subnet_arp(eee);
+#ifdef __OHOS__
+            tuntap_prewarm_gateways(&(eee->device));
+#endif
             eee->subnet_scanned = 1;
         }
+#ifdef __OHOS__
+        /* 立即冲刷待发出的 ARP / NDP 控制帧，避免等下次 tunFd 可读才发出 */
+        {
+            int guard = 0;
+            while (tuntap_has_pending_ctrl() && guard < 16) {
+                readFromTAPSocket(eee);
+                guard++;
+            }
+        }
+#endif
         if (eee->device.ip_addr != 0 && eee->sn_ack_count > 0) {
             if (nowTime - last_garp >= 60) {
                 send_gratuitous_arp(eee);
