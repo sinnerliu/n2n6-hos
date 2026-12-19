@@ -78,6 +78,15 @@ export interface ParsedRoute {
   isDefaultRoute: boolean;
 }
 
+export function generateRandomMac(): string {
+  const bytes: string[] = ['02'];
+  for (let i = 1; i < 6; i++) {
+    const val = Math.floor(Math.random() * 256);
+    bytes.push(val.toString(16).padStart(2, '0'));
+  }
+  return bytes.join(':');
+}
+
 export const DEFAULT_PROFILE: N2nProfile = {
   id: 'default-profile',
   name: '默认配置',
@@ -92,7 +101,7 @@ export const DEFAULT_PROFILE: N2nProfile = {
   defaultGateway: '192.168.254.1',
   defaultGateway6: '',
   dnsServer: '',
-  mac: '',
+  mac: generateRandomMac(),
   ipFamily: 0,
   localPort: 0,
   traceLevel: 2,
@@ -119,7 +128,7 @@ export function createEmptyProfile(seq: number): N2nProfile {
     defaultGateway: '192.168.254.1',
     defaultGateway6: '',
     dnsServer: '',
-    mac: '',
+    mac: generateRandomMac(),
     ipFamily: 0,
     localPort: 0,
     traceLevel: 2,
@@ -158,7 +167,7 @@ export function normalizeProfile(raw: Partial<N2nProfile>): N2nProfile {
     defaultGateway: raw.defaultGateway ?? '',
     defaultGateway6: raw.defaultGateway6 ?? '',
     dnsServer: raw.dnsServer ?? '',
-    mac: raw.mac ?? '',
+    mac: (raw.mac ?? '').trim().length > 0 ? (raw.mac ?? '').trim() : generateRandomMac(),
     ipFamily: raw.ipFamily ?? 0,
     localPort: raw.localPort ?? 0,
     traceLevel: raw.traceLevel ?? 2,

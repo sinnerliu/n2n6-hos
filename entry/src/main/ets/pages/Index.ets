@@ -9,6 +9,7 @@ import {
   cloneProfile,
   createEmptyProfile,
   formatIpv4Cidr,
+  generateRandomMac,
   getCipherOption,
   getTraceLevelLabel
 } from '../model/N2nProfile';
@@ -243,7 +244,7 @@ struct Index {
       defaultGateway: this.editDefaultGateway.trim(),
       defaultGateway6: this.editDefaultGateway6.trim(),
       dnsServer: this.editDnsServer.trim(),
-      mac: this.editMac.trim(),
+      mac: this.editMac.trim().length > 0 ? this.editMac.trim() : generateRandomMac(),
       ipFamily: this.editIpFamily,
       localPort: Number.isNaN(localPortVal) || localPortVal < 0 ? 0 : localPortVal,
       traceLevel: TRACE_LEVEL_OPTIONS[this.editTraceLevelIndex].value,
@@ -724,8 +725,28 @@ struct Index {
                 (v) => { this.editDefaultGateway6 = v; })
               this.FormField('DNS 服务器 IP（可选）', '多个用逗号分隔', this.editDnsServer,
                 (v) => { this.editDnsServer = v; })
-              this.FormField('MAC 地址（可选）', '例如 e2:3a:9f:a4:b3:eb', this.editMac,
-                (v) => { this.editMac = v; })
+              Column({ space: 6 }) {
+                Text('MAC 地址').fontSize(12).fontColor(OHOS_TEXT_SECONDARY).alignSelf(ItemAlign.Start)
+                Row({ space: 8 }) {
+                  TextInput({ placeholder: '例如 02:3a:9f:a4:b3:eb', text: this.editMac })
+                    .backgroundColor('#F5F7FA')
+                    .borderRadius(12)
+                    .height(42)
+                    .layoutWeight(1)
+                    .onChange((v) => { this.editMac = v; })
+                  Button('随机')
+                    .height(42)
+                    .fontSize(13)
+                    .fontColor(OHOS_BLUE)
+                    .backgroundColor(OHOS_BLUE_SOFT)
+                    .borderRadius(12)
+                    .onClick(() => {
+                      this.editMac = generateRandomMac();
+                    })
+                }
+                .width('100%')
+              }
+              .width('100%')
 
               Row() {
                 Text('默认网段走指定网关').fontSize(14).fontColor(OHOS_TEXT_PRIMARY)

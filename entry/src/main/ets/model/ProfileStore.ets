@@ -20,11 +20,21 @@ export async function loadProfiles(context: common.Context): Promise<ProfileStor
     if (raw && raw.length > 0) {
       const parsed = JSON.parse(raw) as Partial<N2nProfile>[];
       if (Array.isArray(parsed) && parsed.length > 0) {
-        const normalized: N2nProfile[] = parsed.map((p) => normalizeProfile(p));
+        let needSave = false;
+        const normalized: N2nProfile[] = parsed.map((p) => {
+          if (!p.mac || p.mac.trim().length === 0) {
+            needSave = true;
+          }
+          return normalizeProfile(p);
+        });
         const hasActive = normalized.some((p) => p.id === savedActiveId);
+        const activeId = hasActive ? savedActiveId : normalized[0].id;
+        if (needSave) {
+          await saveProfiles(context, normalized, activeId);
+        }
         return {
           profiles: normalized,
-          activeId: hasActive ? savedActiveId : normalized[0].id
+          activeId: activeId
         };
       }
     }
@@ -32,6 +42,7 @@ export async function loadProfiles(context: common.Context): Promise<ProfileStor
     // 读取失败时回退到默认配置
   }
   const initial = cloneProfile(DEFAULT_PROFILE);
+  await saveProfiles(context, [initial], initial.id);
   return {
     profiles: [initial],
     activeId: initial.id
