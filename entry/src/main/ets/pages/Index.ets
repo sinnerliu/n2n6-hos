@@ -130,7 +130,7 @@ function parseMgmtOutput(raw: string): ParsedMgmtInfo {
 @Entry
 @Component
 struct Index {
-  @State currentTab: number = 0; // 0: 仪表盘, 1: 设备, 2: 配置
+  @State currentTab: number = 0; // 0: 仪表盘, 1: 设备, 2: 日志, 3: 配置
 
   // 多配置列表与当前选中项
   @State profiles: N2nProfile[] = [cloneProfile(DEFAULT_PROFILE)];
@@ -171,7 +171,6 @@ struct Index {
   @State logs: string[] = [];
   @State copyTip: string = '';
   @State exportTip: string = '';
-  @State showLogCard: boolean = true;
 
   // 实时网速与流量
   @State txSpeedText: string = '0 B/s';
@@ -717,7 +716,7 @@ struct Index {
           .fontColor(OHOS_BLUE)
           .fontWeight(FontWeight.Medium)
           .onClick(() => {
-            this.currentTab = 2;
+            this.currentTab = 3;
             this.openEditor(null);
           })
       }
@@ -869,7 +868,7 @@ struct Index {
             .backgroundColor(OHOS_CARD)
             .borderRadius(20)
             .onClick(() => {
-              this.currentTab = 2;
+              this.currentTab = 3;
             })
 
             Column({ space: 6 }) {
@@ -916,71 +915,6 @@ struct Index {
                 .fontSize(11)
                 .fontColor(OHOS_GREEN)
                 .width('100%')
-            }
-          }
-          .width('100%')
-          .padding(14)
-          .backgroundColor(OHOS_CARD)
-          .borderRadius(20)
-
-          // 卡片 5：可折叠运行日志
-          Column({ space: 8 }) {
-            Row() {
-              Text('运行日志')
-                .fontSize(14)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(OHOS_TEXT_PRIMARY)
-              if (this.copyTip.length > 0) {
-                Text(this.copyTip)
-                  .fontSize(12)
-                  .fontColor(OHOS_BLUE)
-                  .margin({ left: 8 })
-              }
-              Blank()
-              Text('复制')
-                .fontSize(12)
-                .fontColor(OHOS_BLUE)
-                .margin({ right: 12 })
-                .onClick(() => this.copyLogs())
-              Text('清空')
-                .fontSize(12)
-                .fontColor(OHOS_TEXT_SECONDARY)
-                .margin({ right: 12 })
-                .onClick(() => { this.logs = []; })
-              Text(this.showLogCard ? '收起 ▲' : '展开 ▼')
-                .fontSize(12)
-                .fontColor(OHOS_TEXT_SECONDARY)
-                .onClick(() => { this.showLogCard = !this.showLogCard; })
-            }
-            .width('100%')
-
-            if (this.showLogCard) {
-              Scroll() {
-                Column({ space: 3 }) {
-                  if (this.logs.length === 0) {
-                    Text('暂无日志，点击底部“连接”按钮启动')
-                      .fontSize(12)
-                      .fontColor('#98A2B3')
-                      .width('100%')
-                  } else {
-                    ForEach(this.logs, (line: string, idx: number) => {
-                      Text(line)
-                        .fontSize(11)
-                        .fontFamily('monospace')
-                        .fontColor('#E4E7EC')
-                        .width('100%')
-                    }, (line: string, idx: number) => `${idx}_${line}`)
-                  }
-                }
-                .alignItems(HorizontalAlign.Start)
-                .width('100%')
-              }
-              .align(Alignment.Top)
-              .height(160)
-              .width('100%')
-              .padding(10)
-              .backgroundColor('#181A20')
-              .borderRadius(14)
             }
           }
           .width('100%')
@@ -1352,7 +1286,7 @@ struct Index {
                 (v) => { this.editDefaultGateway = v; })
               this.FormField('IPv6 网关（可选）', '例如 fd00::1', this.editDefaultGateway6,
                 (v) => { this.editDefaultGateway6 = v; })
-              this.FormField('DNS 服务器 IP（可选）', '多个用逗号分隔', this.editDnsServer,
+              this.FormField('DNS 服务器 IP（可选）', '隧道内 DNS，留空则沿用系统 DNS', this.editDnsServer,
                 (v) => { this.editDnsServer = v; })
 
               Column({ space: 6 }) {
@@ -1569,6 +1503,82 @@ struct Index {
     }
   }
 
+  @Builder
+  LogsTab() {
+    Column({ space: 10 }) {
+      Row() {
+        Column({ space: 2 }) {
+          Text('日志')
+            .fontSize(24)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(OHOS_TEXT_PRIMARY)
+          Text(`共 ${this.logs.length} 条记录`)
+            .fontSize(12)
+            .fontColor(OHOS_TEXT_SECONDARY)
+        }
+        .alignItems(HorizontalAlign.Start)
+
+        Blank()
+
+        if (this.copyTip.length > 0) {
+          Text(this.copyTip)
+            .fontSize(12)
+            .fontColor(OHOS_BLUE)
+            .margin({ right: 10 })
+        }
+        Button('复制')
+          .height(34)
+          .fontSize(13)
+          .fontColor(OHOS_BLUE)
+          .backgroundColor(OHOS_BLUE_SOFT)
+          .borderRadius(17)
+          .margin({ right: 8 })
+          .onClick(() => this.copyLogs())
+        Button('清空')
+          .height(34)
+          .fontSize(13)
+          .fontColor(OHOS_TEXT_SECONDARY)
+          .backgroundColor('#E5E7EB')
+          .borderRadius(17)
+          .onClick(() => { this.logs = []; })
+      }
+      .width('100%')
+      .padding({ left: 20, right: 20, top: 14, bottom: 2 })
+
+      Scroll() {
+        Column({ space: 4 }) {
+          if (this.logs.length === 0) {
+            Text('暂无日志，在“仪表盘”点击连接后这里会显示启动参数与实时运行日志')
+              .fontSize(13)
+              .fontColor('#98A2B3')
+              .width('100%')
+          } else {
+            ForEach(this.logs, (line: string, idx: number) => {
+              Text(line)
+                .fontSize(11)
+                .fontFamily('monospace')
+                .fontColor('#E4E7EC')
+                .width('100%')
+            }, (line: string, idx: number) => `${idx}_${line}`)
+          }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+      }
+      .align(Alignment.Top)
+      .layoutWeight(1)
+      .width('calc(100% - 32vp)')
+      .padding(14)
+      .margin({ bottom: 12 })
+      .backgroundColor('#181A20')
+      .borderRadius(18)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Start)
+    .backgroundColor(OHOS_BG)
+  }
+
   build() {
     Tabs({ barPosition: BarPosition.End, index: this.currentTab }) {
       TabContent() {
@@ -1580,6 +1590,11 @@ struct Index {
         this.DevicesTab()
       }
       .tabBar('设备')
+
+      TabContent() {
+        this.LogsTab()
+      }
+      .tabBar('日志')
 
       TabContent() {
         this.ConfigTab()

@@ -37,11 +37,11 @@ export interface TraceLevelOption {
 }
 
 export const CIPHER_OPTIONS: CipherOption[] = [
-  { value: 'cc20', label: 'ChaCha20 (-A4 默认)', flag: '-A4', requireKey: true },
-  { value: 'aes', label: 'AES-CBC (-A3)', flag: '-A3', requireKey: true },
-  { value: 'tf', label: 'Twofish (-A2)', flag: '-A2', requireKey: false },
-  { value: 'speck', label: 'Speck (-A5)', flag: '-A5', requireKey: true },
-  { value: 'none', label: '不加密 (-A1)', flag: '-A1', requireKey: false }
+  { value: 'cc20', label: 'ChaCha20', flag: '-A4', requireKey: true },
+  { value: 'aes', label: 'AES-CBC', flag: '-A3', requireKey: true },
+  { value: 'tf', label: 'Twofish', flag: '-A2', requireKey: false },
+  { value: 'speck', label: 'Speck', flag: '-A5', requireKey: true },
+  { value: 'none', label: '不加密', flag: '-A1', requireKey: false }
 ];
 
 export const TRACE_LEVEL_OPTIONS: TraceLevelOption[] = [
