@@ -36,17 +36,21 @@ jobs:
           hvigorw clean --no-daemon
           hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon
 
-      - name: 重命名 HAP 为 n2n6.hap
+      - name: 重命名 HAP 产物
         run: |
           mkdir -p dist
+          BUILD_DATE=$(TZ=Asia/Shanghai date +'%Y%m%d')
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          HAP_BASE="n2n6-hos-${BUILD_DATE}-${SHORT_SHA}-unsigned"
           HAP_FILE=$(find . -path '*/build/default/outputs/*.hap' -o -path '*/build/default/outputs/*/*.hap' | head -n 1)
           echo "找到构建产物: $HAP_FILE"
-          cp "$HAP_FILE" dist/n2n6.hap
-          ls -lh dist/n2n6.hap
+          cp "$HAP_FILE" "dist/${HAP_BASE}.hap"
+          echo "HAP_BASE=${HAP_BASE}" >> "$GITHUB_ENV"
+          ls -lh "dist/${HAP_BASE}.hap"
 
       - name: 上传 HAP 产物
         uses: actions/upload-artifact@v4
         with:
-          name: n2n6
-          path: dist/n2n6.hap
+          name: ${{ env.HAP_BASE }}
+          path: dist/${{ env.HAP_BASE }}.hap
           if-no-files-found: error
