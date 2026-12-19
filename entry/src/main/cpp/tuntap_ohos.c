@@ -346,20 +346,20 @@ int tuntap_open(tuntap_dev *device, struct tuntap_config *config) {
     return tun_fd;
 }
 
-int tuntap_read(struct tuntap_dev *tuntap, unsigned char *buf, int len) {
+ssize_t tuntap_read(struct tuntap_dev *tuntap, unsigned char *buf, size_t len) {
     if (!tuntap || !buf || len <= ETH_HDR_LEN) {
         return -1;
     }
 
     /* 优先发送待发出的 ARP / NDP 控制帧 */
-    int ctrl_len = dequeue_ctrl_frame(buf, len);
+    int ctrl_len = dequeue_ctrl_frame(buf, (int)len);
     if (ctrl_len > 0) {
         n2n_ohos_add_tx((uint64_t)ctrl_len);
-        return ctrl_len;
+        return (ssize_t)ctrl_len;
     }
 
     uint8_t ip_buf[FRAME_MAX_LEN];
-    int max_ip = len - ETH_HDR_LEN;
+    int max_ip = (int)len - ETH_HDR_LEN;
     if (max_ip > FRAME_MAX_LEN) {
         max_ip = FRAME_MAX_LEN;
     }
@@ -433,7 +433,7 @@ int tuntap_read(struct tuntap_dev *tuntap, unsigned char *buf, int len) {
     return 0;
 }
 
-int tuntap_write(struct tuntap_dev *tuntap, unsigned char *buf, int len) {
+ssize_t tuntap_write(struct tuntap_dev *tuntap, unsigned char *buf, size_t len) {
     if (!tuntap || !buf || len < ETH_HDR_LEN) {
         return 0;
     }
@@ -441,7 +441,7 @@ int tuntap_write(struct tuntap_dev *tuntap, unsigned char *buf, int len) {
     uint16_t eth_type = (uint16_t)((buf[12] << 8) | buf[13]);
     const uint8_t *src_mac = buf + 6;
     const uint8_t *payload = buf + ETH_HDR_LEN;
-    int payload_len = len - ETH_HDR_LEN;
+    int payload_len = (int)len - ETH_HDR_LEN;
 
     n2n_ohos_add_rx((uint64_t)len);
 
@@ -506,4 +506,11 @@ void tuntap_close(struct tuntap_dev *device) {
 void tuntap_get_address(struct tuntap_dev *device) {
     /* 鸿蒙由 VpnExtensionAbility 配置 IP，这里保持当前值 */
     (void)device;
+}
+
+int set_ipaddress(const tuntap_dev *device, int static_address) {
+    /* 鸿蒙由 VpnExtensionAbility 统一配置 IP，这里直接返回成功 */
+    (void)device;
+    (void)static_address;
+    return 0;
 }

@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "n2n_runner.h"
 
 #include <errno.h>

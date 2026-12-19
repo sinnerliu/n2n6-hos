@@ -52,6 +52,14 @@ set_source_files_properties(
     PROPERTIES COMPILE_FLAGS "-std=c99 -fno-strict-aliasing -ffunction-sections -fdata-sections"
 )
 
+# x86_64 目标启用 -maes 以兼容 n2n6/aes.c 中的 AES-NI 内联指令
+if(OHOS_ARCH STREQUAL "x86_64" OR CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    set_source_files_properties(
+        n2n6/aes.c
+        PROPERTIES COMPILE_FLAGS "-std=c99 -fno-strict-aliasing -ffunction-sections -fdata-sections -maes"
+    )
+endif()
+
 target_link_libraries(n2n_ohos PUBLIC
     libace_napi.z.so
     libhilog_ndk.z.so
