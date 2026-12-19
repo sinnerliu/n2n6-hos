@@ -13,7 +13,8 @@ import {
   formatIpv4Cidr,
   generateRandomMac,
   getCipherOption,
-  getTraceLevelLabel
+  getTraceLevelLabel,
+  parseEdgeConfToProfile
 } from '../model/N2nProfile';
 import { loadProfiles, saveProfiles } from '../model/ProfileStore';
 import {
@@ -179,6 +180,7 @@ struct Index {
   @State rxTotalBytes: number = 0;
   @State txTotalText: string = '0 B';
   @State rxTotalText: string = '0 B';
+  @State uptimeText: string = '00:00:00';
   @State speedBars: number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
   // 设备列表（来自管理端口 127.0.0.1:5664）
@@ -252,6 +254,14 @@ struct Index {
       return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
     }
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  private formatUptime(totalSec: number): string {
+    const sec = Math.max(0, Math.floor(totalSec));
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    return `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
   }
 
   private getTxRatioPercent(): number {
@@ -338,6 +348,7 @@ struct Index {
           this.statusText = '未连接';
           this.txSpeedText = '0 B/s';
           this.rxSpeedText = '0 B/s';
+          this.uptimeText = '00:00:00';
           this.peers = [];
           this.p2pCount = 0;
           this.pspCount = 0;
@@ -357,12 +368,14 @@ struct Index {
         const rxSpeed = (data.parameters?.['rxSpeed'] as number | undefined) ?? 0;
         const txTotal = (data.parameters?.['txTotal'] as number | undefined) ?? 0;
         const rxTotal = (data.parameters?.['rxTotal'] as number | undefined) ?? 0;
+        const uptimeSec = (data.parameters?.['uptimeSec'] as number | undefined) ?? 0;
         this.txSpeedText = this.formatSpeed(txSpeed);
         this.rxSpeedText = this.formatSpeed(rxSpeed);
         this.txTotalBytes = txTotal;
         this.rxTotalBytes = rxTotal;
         this.txTotalText = this.formatBytes(txTotal);
         this.rxTotalText = this.formatBytes(rxTotal);
+        this.uptimeText = this.formatUptime(uptimeSec);
 
         const nextBars = this.speedBars.slice(1);
         nextBars.push(txSpeed + rxSpeed);
@@ -512,6 +525,88 @@ struct Index {
   private selectProfile(id: string): void {
     this.activeProfileId = id;
     this.persistProfiles();
+  }
+
+  private confirmDeleteProfile(item: N2nProfile): void {
+    AlertDialog.show({
+      title: '确认删除配置',
+      message: `确定要删除“${item.name}”吗？删除后无法恢复。`,
+      autoCancel: true,
+      primaryButton: {
+        value: '取消',
+        action: () => {}
+      },
+      secondaryButton: {
+        value: '删除',
+        fontColor: OHOS_DANGER,
+        action: () => {
+          this.deleteProfile(item.id);
+        }
+      }
+    });
+  }
+
+  private duplicateProfile(item: N2nProfile): void {
+    const copy = cloneProfile(item);
+    copy.id = `profile-${Date.now()}-${this.profiles.length + 1}`;
+    copy.name = `${item.name} 副本`;
+    copy.mac = generateRandomMac(); // 避免复制后与原配置 MAC 冲突
+    this.profiles = this.profiles.concat([copy]);
+    this.activeProfileId = copy.id;
+    this.persistProfiles();
+    this.showExportTip(`已复制为“${copy.name}”（已分配新 MAC）`);
+  }
+
+  private async importProfile(): Promise<void> {
+    let text = '';
+    try {
+      const ctx = getContext(this) as common.UIAbilityContext;
+      const docPicker = new picker.DocumentViewPicker(ctx);
+      const opt = new picker.DocumentSelectOptions();
+      opt.maxSelectNumber = 1;
+      opt.fileSuffixFilters = ['.conf', '.txt'];
+      const uris = await docPicker.select(opt);
+      if (uris && uris.length > 0) {
+        const file = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
+        const stat = fs.statSync(file.fd);
+        const buf = new ArrayBuffer(Math.min(stat.size, 65536));
+        const readLen = fs.readSync(file.fd, buf);
+        fs.closeSync(file);
+        const bytes = new Uint8Array(buf, 0, readLen);
+        let decoded = '';
+        for (let i = 0; i < bytes.length; i++) {
+          decoded += String.fromCharCode(bytes[i]);
+        }
+        text = decodeURIComponent(escape(decoded));
+      }
+    } catch (_err) {
+      // 文件选择器不可用时回退从剪贴板读取
+    }
+
+    if (!text) {
+      try {
+        const pData = await pasteboard.getSystemPasteboard().getData();
+        text = pData.getPrimaryText() ?? '';
+      } catch (_e2) {
+        text = '';
+      }
+    }
+
+    if (!text.trim()) {
+      this.showExportTip('未选择文件且剪贴板为空');
+      return;
+    }
+
+    const parsed = parseEdgeConfToProfile(text, this.profiles.length + 1);
+    if (!parsed) {
+      this.showExportTip('未识别到有效的 n2n6 配置参数');
+      return;
+    }
+
+    this.profiles = this.profiles.concat([parsed]);
+    this.activeProfileId = parsed.id;
+    this.persistProfiles();
+    this.showExportTip(`已导入“${parsed.name}”`);
   }
 
   private deleteProfile(id: string): void {
@@ -704,7 +799,7 @@ struct Index {
             .height(7)
             .borderRadius(4)
             .backgroundColor(this.isConnected ? OHOS_GREEN : '#98A2B3')
-          Text(this.statusText)
+          Text(this.isConnected ? `${this.statusText} · ${this.uptimeText}` : this.statusText)
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.isConnected ? '#027A48' : OHOS_TEXT_SECONDARY)
@@ -895,10 +990,18 @@ struct Index {
 
           // 卡片 4：中心节点
           Column({ space: 4 }) {
+          Row() {
             Text('中心节点')
               .fontSize(13)
               .fontColor(OHOS_TEXT_SECONDARY)
-              .width('100%')
+            Blank()
+            if (this.isConnected) {
+              Text(`运行时长 ${this.uptimeText}`)
+                .fontSize(11)
+                .fontColor(OHOS_BLUE)
+            }
+          }
+          .width('100%')
             Text(this.getActiveProfile().supernode || '未配置')
               .fontSize(15)
               .fontWeight(FontWeight.Bold)
@@ -1390,6 +1493,14 @@ struct Index {
             .fontWeight(FontWeight.Bold)
             .fontColor(OHOS_TEXT_PRIMARY)
           Blank()
+          Button('导入')
+            .height(34)
+            .fontSize(13)
+            .fontColor(OHOS_BLUE)
+            .backgroundColor(OHOS_BLUE_SOFT)
+            .borderRadius(17)
+            .margin({ right: 8 })
+            .onClick(() => { this.importProfile(); })
           Button('+ 新增')
             .height(34)
             .fontSize(13)
@@ -1439,32 +1550,6 @@ struct Index {
                   }
                   .layoutWeight(1)
                   .onClick(() => this.selectProfile(item.id))
-
-                  Row({ space: 6 }) {
-                    Button('导出')
-                      .height(30)
-                      .fontSize(12)
-                      .fontColor('#027A48')
-                      .backgroundColor('#ECFDF3')
-                      .borderRadius(15)
-                      .onClick(() => { this.exportProfileToFile(item); })
-                    Button('编辑')
-                      .height(30)
-                      .fontSize(12)
-                      .fontColor(OHOS_BLUE)
-                      .backgroundColor(OHOS_BLUE_SOFT)
-                      .borderRadius(15)
-                      .onClick(() => this.openEditor(item))
-                    if (this.profiles.length > 1) {
-                      Button('删除')
-                        .height(30)
-                        .fontSize(12)
-                        .fontColor(OHOS_DANGER)
-                        .backgroundColor('#FEECEB')
-                        .borderRadius(15)
-                        .onClick(() => this.deleteProfile(item.id))
-                    }
-                  }
                 }
                 .width('100%')
 
@@ -1476,6 +1561,42 @@ struct Index {
                   .fontSize(12)
                   .fontColor(OHOS_TEXT_SECONDARY)
                   .width('100%')
+
+                Row({ space: 8 }) {
+                  Blank()
+                  Button('复制')
+                    .height(30)
+                    .fontSize(12)
+                    .fontColor(OHOS_TEXT_PRIMARY)
+                    .backgroundColor('#F1F3F5')
+                    .borderRadius(15)
+                    .onClick(() => { this.duplicateProfile(item); })
+                  Button('导出')
+                    .height(30)
+                    .fontSize(12)
+                    .fontColor('#027A48')
+                    .backgroundColor('#ECFDF3')
+                    .borderRadius(15)
+                    .onClick(() => { this.exportProfileToFile(item); })
+                  Button('编辑')
+                    .height(30)
+                    .fontSize(12)
+                    .fontColor(OHOS_BLUE)
+                    .backgroundColor(OHOS_BLUE_SOFT)
+                    .borderRadius(15)
+                    .onClick(() => this.openEditor(item))
+                  if (this.profiles.length > 1) {
+                    Button('删除')
+                      .height(30)
+                      .fontSize(12)
+                      .fontColor(OHOS_DANGER)
+                      .backgroundColor('#FEECEB')
+                      .borderRadius(15)
+                      .onClick(() => this.confirmDeleteProfile(item))
+                  }
+                }
+                .width('100%')
+                .padding({ top: 4 })
               }
               .width('100%')
               .padding(16)

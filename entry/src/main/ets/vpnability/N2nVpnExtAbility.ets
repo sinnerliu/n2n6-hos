@@ -1,4 +1,4 @@
-import { vpnExtension, VpnExtensionAbility } from '@kit.NetworkKit';
+import { connection, vpnExtension, VpnExtensionAbility } from '@kit.NetworkKit';
 import { Want } from '@kit.AbilityKit';
 import { commonEventManager, BusinessError } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
@@ -43,11 +43,15 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
   private tickCount: number = 0;
   private currentProfileName: string = '默认配置';
   private currentVirtualIp: string = '';
+  private connectedSince: number = 0;
   private querySub: commonEventManager.CommonEventSubscriber | null = null;
+  private netConn: connection.NetConnection | null = null;
+  private lastNetType: string = '';
 
   onCreate(want: Want): void {
     hilog.info(DOMAIN, TAG, 'N2nVpnExtAbility onCreate');
     this.registerPeerQueryListener();
+    this.registerNetWatcher();
     const profileJson = want.parameters?.['profile'] as string | undefined;
     let profile: N2nProfile = DEFAULT_PROFILE;
     if (profileJson) {
@@ -84,17 +88,63 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
     });
   }
 
-  private emitStats(txSpeed: number, rxSpeed: number, txTotal: number, rxTotal: number): void {
+  private emitStats(txSpeed: number, rxSpeed: number, txTotal: number, rxTotal: number, uptimeSec: number): void {
     commonEventManager.publish(EVENT_VPN_STATS, {
       parameters: {
         txSpeed: txSpeed,
         rxSpeed: rxSpeed,
         txTotal: txTotal,
-        rxTotal: rxTotal
+        rxTotal: rxTotal,
+        uptimeSec: uptimeSec
       }
     }, (_err: BusinessError) => {
       // 忽略统计广播异常
     });
+  }
+
+  private getNetTypeLabel(caps: connection.NetCapabilities): string {
+    if (!caps.bearerTypes || caps.bearerTypes.length === 0) {
+      return '未知网络';
+    }
+    const bt = caps.bearerTypes[0];
+    if (bt === connection.NetBearType.BEARER_WIFI) {
+      return 'Wi-Fi';
+    }
+    if (bt === connection.NetBearType.BEARER_CELLULAR) {
+      return '蜂窝网络 (4G/5G)';
+    }
+    if (bt === connection.NetBearType.BEARER_ETHERNET) {
+      return '以太网';
+    }
+    return '其他网络';
+  }
+
+  private registerNetWatcher(): void {
+    try {
+      this.netConn = connection.createNetConnection();
+      this.netConn.on('netCapabilitiesChange', (info: connection.NetCapabilityInfo) => {
+        const netLabel = this.getNetTypeLabel(info.netCap);
+        if (this.lastNetType.length > 0 && this.lastNetType !== netLabel) {
+          this.emitLog(2, `检测到网络切换：${this.lastNetType} → ${netLabel}，隧道将自动保活重注册`);
+        }
+        this.lastNetType = netLabel;
+      });
+      this.netConn.on('netLost', () => {
+        this.emitLog(1, '当前物理网络已断开，等待网络恢复...');
+      });
+      this.netConn.on('netAvailable', () => {
+        if (this.lastNetType.length > 0) {
+          this.emitLog(2, `物理网络已就绪（${this.lastNetType}），保持 n2n6 隧道运行`);
+        }
+      });
+      this.netConn.register((err: BusinessError) => {
+        if (err) {
+          hilog.warn(DOMAIN, TAG, '注册网络切换监听失败: %{public}d %{public}s', err.code, err.message);
+        }
+      });
+    } catch (_err) {
+      // 忽略监听注册异常
+    }
   }
 
   private emitPeersFromMgmt(): void {
@@ -154,6 +204,7 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
     this.lastTxBytes = 0;
     this.lastRxBytes = 0;
     this.lastStatsTime = Date.now();
+    this.connectedSince = Date.now();
     this.tickCount = 0;
 
     this.publishRunningNotification(0, 0);
@@ -164,13 +215,14 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
       const s = n2nNative.getStats();
       const txSpeed = Math.max(0, (s.txBytes - this.lastTxBytes) / dt);
       const rxSpeed = Math.max(0, (s.rxBytes - this.lastRxBytes) / dt);
+      const uptimeSec = this.connectedSince > 0 ? Math.floor((now - this.connectedSince) / 1000) : 0;
 
       this.lastTxBytes = s.txBytes;
       this.lastRxBytes = s.rxBytes;
       this.lastStatsTime = now;
       this.tickCount++;
 
-      this.emitStats(txSpeed, rxSpeed, s.txBytes, s.rxBytes);
+      this.emitStats(txSpeed, rxSpeed, s.txBytes, s.rxBytes, uptimeSec);
 
       // 每 3 秒更新一次通知栏和设备列表，兼顾保活提示与省电
       if (this.tickCount % 3 === 0) {
@@ -335,6 +387,10 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
       commonEventManager.unsubscribe(this.querySub, () => {});
       this.querySub = null;
     }
+    if (this.netConn) {
+      this.netConn.unregister(() => {});
+      this.netConn = null;
+    }
     n2nNative.stopEdge();
     if (this.vpnConn) {
       this.vpnConn.destroy().catch((err: BusinessError) => {
@@ -343,7 +399,8 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
       this.vpnConn = null;
     }
     this.tunFd = -1;
-    this.emitStats(0, 0, 0, 0);
+    this.connectedSince = 0;
+    this.emitStats(0, 0, 0, 0, 0);
     this.emitState('stopped', '已断开连接');
   }
 }

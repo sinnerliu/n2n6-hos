@@ -355,3 +355,138 @@ export function buildRoutesFromProfile(profile: N2nProfile): ParsedRoute[] {
 
   return routes;
 }
+
+export function parseEdgeConfToProfile(confText: string, seq: number): N2nProfile | null {
+  if (!confText || confText.trim().length === 0) {
+    return null;
+  }
+  const p = createEmptyProfile(seq);
+  p.name = `导入配置 ${seq}`;
+  p.enableRouting = false;
+  p.enableMulticast = false;
+  const customRouteLines: string[] = [];
+  let hasHalfDefault0 = false;
+  let hasHalfDefault128 = false;
+  let snCount = 0;
+
+  // 先提取注释里的配置名
+  const lines = confText.split(/\r?\n/);
+  const tokens: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) {
+      continue;
+    }
+    if (line.startsWith('#')) {
+      const m = line.match(/配置文件\s*[:：]\s*(.+)$/);
+      if (m && m[1].trim().length > 0) {
+        p.name = m[1].trim();
+      }
+      continue;
+    }
+    const parts = line.split(/\s+/);
+    for (let j = 0; j < parts.length; j++) {
+      if (parts[j].length > 0) {
+        tokens.push(parts[j]);
+      }
+    }
+  }
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok === '-f' || tok === '--foreground') {
+      continue;
+    } else if (tok === '-r') {
+      p.enableRouting = true;
+    } else if (tok === '-E') {
+      p.enableMulticast = true;
+    } else if (tok === '-4') {
+      p.ipFamily = 4;
+    } else if (tok === '-6') {
+      p.ipFamily = 6;
+    } else if (tok.startsWith('-c=')) {
+      p.community = tok.substring(3);
+    } else if (tok === '-c' && i + 1 < tokens.length) {
+      p.community = tokens[++i];
+    } else if (tok.startsWith('-k=')) {
+      p.key = tok.substring(3);
+    } else if (tok === '-k' && i + 1 < tokens.length) {
+      p.key = tokens[++i];
+    } else if (tok.startsWith('-l=')) {
+      const sn = tok.substring(3);
+      if (snCount === 0) p.supernode = sn;
+      else if (snCount === 1) p.supernode2 = sn;
+      snCount++;
+    } else if (tok === '-l' && i + 1 < tokens.length) {
+      const sn = tokens[++i];
+      if (snCount === 0) p.supernode = sn;
+      else if (snCount === 1) p.supernode2 = sn;
+      snCount++;
+    } else if (tok.startsWith('-a=') || (tok === '-a' && i + 1 < tokens.length)) {
+      const val = tok.startsWith('-a=') ? tok.substring(3) : tokens[++i];
+      const cleaned = val.replace(/^static:/i, '').replace(/^dhcp:/i, 'dhcp');
+      if (cleaned.includes('/')) {
+        const seg = cleaned.split('/');
+        p.ipv4 = seg[0].trim();
+        const plen = Number.parseInt(seg[1].trim(), 10);
+        if (!Number.isNaN(plen) && plen >= 0 && plen <= 32) {
+          p.netmask = prefixToNetmask(plen);
+        }
+      } else {
+        p.ipv4 = cleaned.trim();
+      }
+    } else if (tok.startsWith('-y=') || (tok === '-y' && i + 1 < tokens.length)) {
+      p.ipv6 = tok.startsWith('-y=') ? tok.substring(3) : tokens[++i];
+    } else if (tok.startsWith('-m=') || (tok === '-m' && i + 1 < tokens.length)) {
+      p.mac = tok.startsWith('-m=') ? tok.substring(3) : tokens[++i];
+    } else if (tok.startsWith('-M=') || (tok === '-M' && i + 1 < tokens.length)) {
+      const mtu = Number.parseInt(tok.startsWith('-M=') ? tok.substring(3) : tokens[++i], 10);
+      if (!Number.isNaN(mtu) && mtu > 0) p.mtu = mtu;
+    } else if (tok.startsWith('-p=') || (tok === '-p' && i + 1 < tokens.length)) {
+      const port = Number.parseInt(tok.startsWith('-p=') ? tok.substring(3) : tokens[++i], 10);
+      if (!Number.isNaN(port) && port >= 0) p.localPort = port;
+    } else if (tok.startsWith('-A') || (tok === '-A' && i + 1 < tokens.length)) {
+      let modeStr = '';
+      if (tok.startsWith('-A=')) {
+        modeStr = tok.substring(3);
+      } else if (tok === '-A' && i + 1 < tokens.length) {
+        modeStr = tokens[++i];
+      } else {
+        modeStr = tok.substring(2);
+      }
+      modeStr = modeStr.replace(/^[Aa]/, '');
+      const modeNum = Number.parseInt(modeStr, 10);
+      if (modeNum === 1) p.cipher = 'none';
+      else if (modeNum === 2) p.cipher = 'tf';
+      else if (modeNum === 3) p.cipher = 'aes';
+      else if (modeNum === 4) p.cipher = 'cc20';
+      else if (modeNum === 5) p.cipher = 'speck';
+    } else if (tok.startsWith('-R=') || (tok === '-R' && i + 1 < tokens.length)) {
+      const rval = tok.startsWith('-R=') ? tok.substring(3) : tokens[++i];
+      const comma = rval.indexOf(',');
+      if (comma > 0) {
+        const cidr = rval.substring(0, comma).trim();
+        const gw = rval.substring(comma + 1).trim();
+        if (cidr === '0.0.0.0/1') {
+          hasHalfDefault0 = true;
+          p.defaultGateway = gw;
+        } else if (cidr === '128.0.0.0/1') {
+          hasHalfDefault128 = true;
+          if (!p.defaultGateway) p.defaultGateway = gw;
+        } else {
+          customRouteLines.push(`${cidr} via ${gw}`);
+        }
+      }
+    }
+  }
+
+  if (hasHalfDefault0 && hasHalfDefault128) {
+    p.enableDefaultRoute = true;
+  }
+  p.customRoutes = customRouteLines.join('\n');
+
+  if (!p.supernode && !p.community) {
+    return null;
+  }
+  return p;
+}

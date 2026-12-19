@@ -3239,12 +3239,22 @@ static void readFromMgmtSocket(n2n_edge_t *eee, int *keep_running) {
             inet_ntop(AF_INET, &addr, virt_ip, sizeof(virt_ip));
         }
 
+        const n2n_sock_t *display_sock = &peer->sock;
+        if (display_sock->family == 0 && peer->sock6.family != 0) {
+            display_sock = &peer->sock6;
+        } else if (display_sock->family == AF_INET &&
+                   display_sock->addr.v4[0] == 0 && display_sock->addr.v4[1] == 0 &&
+                   display_sock->addr.v4[2] == 0 && display_sock->addr.v4[3] == 0 &&
+                   peer->sock6.family != 0) {
+            display_sock = &peer->sock6;
+        }
+
         msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE,
                            " %2u  %-17s  %-15s  %-48s  %-7s  %s\n",
                            id++,
                            macaddr_str(mac, peer->mac_addr),
                            virt_ip,
-                           sock_to_cstr(sockaddr, &peer->sock),
+                           sock_to_cstr(sockaddr, display_sock),
                            version,
                            os_name);
         sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
@@ -3272,12 +3282,22 @@ static void readFromMgmtSocket(n2n_edge_t *eee, int *keep_running) {
                 inet_ntop(AF_INET, &addr, virt_ip, sizeof(virt_ip));
             }
 
+            const n2n_sock_t *display_sock = &peer->sock;
+            if (display_sock->family == 0 && peer->sock6.family != 0) {
+                display_sock = &peer->sock6;
+            } else if (display_sock->family == AF_INET &&
+                       display_sock->addr.v4[0] == 0 && display_sock->addr.v4[1] == 0 &&
+                       display_sock->addr.v4[2] == 0 && display_sock->addr.v4[3] == 0 &&
+                       peer->sock6.family != 0) {
+                display_sock = &peer->sock6;
+            }
+
             msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE,
                                " %2u  %-17s  %-15s  %-48s  %-7s  %s\n",
                                id++,
                                macaddr_str(mac, peer->mac_addr),
                                virt_ip,
-                               sock_to_cstr(sockaddr, &peer->sock),
+                               sock_to_cstr(sockaddr, display_sock),
                                version,
                                os_name);
             sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
@@ -3312,12 +3332,22 @@ static void readFromMgmtSocket(n2n_edge_t *eee, int *keep_running) {
                 inet_ntop(AF_INET, &addr, virt_ip, sizeof(virt_ip));
             }
 
+            const n2n_sock_t *display_sock = &peer->sock;
+            if (display_sock->family == 0 && peer->sock6.family != 0) {
+                display_sock = &peer->sock6;
+            } else if (display_sock->family == AF_INET &&
+                       display_sock->addr.v4[0] == 0 && display_sock->addr.v4[1] == 0 &&
+                       display_sock->addr.v4[2] == 0 && display_sock->addr.v4[3] == 0 &&
+                       peer->sock6.family != 0) {
+                display_sock = &peer->sock6;
+            }
+
             msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE,
                                " %2u  %-17s  %-15s  %-48s  %-7s  %s\n",
                                id++,
                                macaddr_str(mac, peer->mac_addr),
                                virt_ip,
-                               sock_to_cstr(sockaddr, &peer->sock),
+                               sock_to_cstr(sockaddr, display_sock),
                                version,
                                os_name);
             sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
