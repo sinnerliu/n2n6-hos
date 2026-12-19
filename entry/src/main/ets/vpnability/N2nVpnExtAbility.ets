@@ -96,7 +96,7 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
   private publishRunningNotification(txSpeed: number, rxSpeed: number): void {
     const req: notificationManager.NotificationRequest = {
       id: NOTIFY_ID,
-      slotType: notificationManager.SlotType.SERVICE_INFORMATION,
+      notificationSlotType: notificationManager.SlotType.CONTENT_INFORMATION,
       isOngoing: true,
       content: {
         notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
