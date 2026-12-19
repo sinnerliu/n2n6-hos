@@ -48,42 +48,64 @@ static void arm64_aes_store_rk_be(uint8_t *dst, const uint32_t *rk, int rounds) 
     }
 }
 
-__attribute__((target("crypto")))
 static void arm64_aes_cbc_encrypt(unsigned char *out, const unsigned char *in, size_t blocks,
                                   const unsigned char *iv, const n2n_aes_context_t *ctx) {
     const uint8_t *rk_bytes = ctx->enc_key_ni;
     uint8x16_t feedback = vld1q_u8(iv);
     for (size_t i = 0; i < blocks; i++) {
-        uint8x16_t pt = vld1q_u8(&in[i * AES_BLOCK_SIZE]);
+        uint8x16_t pt = vld1q_u8(&in[i * N2N_AES_BLOCK_SIZE]);
         uint8x16_t state = veorq_u8(pt, feedback);
         for (int r = 0; r < ctx->Nr - 1; r++) {
-            state = vaeseq_u8(state, vld1q_u8(rk_bytes + r * 16));
-            state = vaesmcq_u8(state);
+            uint8x16_t rk = vld1q_u8(rk_bytes + r * 16);
+            __asm__ volatile(
+                ".arch_extension crypto\n"
+                "aese %0.16b, %1.16b\n"
+                "aesmc %0.16b, %0.16b\n"
+                : "+w"(state)
+                : "w"(rk)
+            );
         }
-        state = vaeseq_u8(state, vld1q_u8(rk_bytes + (ctx->Nr - 1) * 16));
+        uint8x16_t rk_last = vld1q_u8(rk_bytes + (ctx->Nr - 1) * 16);
+        __asm__ volatile(
+            ".arch_extension crypto\n"
+            "aese %0.16b, %1.16b\n"
+            : "+w"(state)
+            : "w"(rk_last)
+        );
         state = veorq_u8(state, vld1q_u8(rk_bytes + ctx->Nr * 16));
         feedback = state;
-        vst1q_u8(&out[i * AES_BLOCK_SIZE], state);
+        vst1q_u8(&out[i * N2N_AES_BLOCK_SIZE], state);
     }
 }
 
-__attribute__((target("crypto")))
 static void arm64_aes_cbc_decrypt(unsigned char *out, const unsigned char *in, size_t blocks,
                                   const unsigned char *iv, const n2n_aes_context_t *ctx) {
     const uint8_t *rk_bytes = ctx->dec_key_ni;
     uint8x16_t feedback = vld1q_u8(iv);
     for (size_t i = 0; i < blocks; i++) {
-        uint8x16_t ct = vld1q_u8(&in[i * AES_BLOCK_SIZE]);
+        uint8x16_t ct = vld1q_u8(&in[i * N2N_AES_BLOCK_SIZE]);
         uint8x16_t state = ct;
         for (int r = 0; r < ctx->Nr - 1; r++) {
-            state = vaesdq_u8(state, vld1q_u8(rk_bytes + r * 16));
-            state = vaesimcq_u8(state);
+            uint8x16_t rk = vld1q_u8(rk_bytes + r * 16);
+            __asm__ volatile(
+                ".arch_extension crypto\n"
+                "aesd %0.16b, %1.16b\n"
+                "aesimc %0.16b, %0.16b\n"
+                : "+w"(state)
+                : "w"(rk)
+            );
         }
-        state = vaesdq_u8(state, vld1q_u8(rk_bytes + (ctx->Nr - 1) * 16));
+        uint8x16_t rk_last = vld1q_u8(rk_bytes + (ctx->Nr - 1) * 16);
+        __asm__ volatile(
+            ".arch_extension crypto\n"
+            "aesd %0.16b, %1.16b\n"
+            : "+w"(state)
+            : "w"(rk_last)
+        );
         state = veorq_u8(state, vld1q_u8(rk_bytes + ctx->Nr * 16));
         state = veorq_u8(state, feedback);
         feedback = ct;
-        vst1q_u8(&out[i * AES_BLOCK_SIZE], state);
+        vst1q_u8(&out[i * N2N_AES_BLOCK_SIZE], state);
     }
 }
 #endif
