@@ -5,6 +5,7 @@ set(NATIVERENDER_ROOT_PATH ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_definitions(
     -D__OHOS__
+    -D_GNU_SOURCE
     -DN2N_NO_SOCKS5
     -DN2N_NO_UPNP
     -DN2N_HAVE_AES
@@ -49,14 +50,14 @@ set_source_files_properties(
     ${N2N6_SOURCES}
     n2n_runner.c
     tuntap_ohos.c
-    PROPERTIES COMPILE_FLAGS "-std=c99 -fno-strict-aliasing -ffunction-sections -fdata-sections"
+    PROPERTIES COMPILE_FLAGS "-std=gnu99 -fno-strict-aliasing -ffunction-sections -fdata-sections"
 )
 
 # x86_64 目标启用 -maes 以兼容 n2n6/aes.c 中的 AES-NI 内联指令
 if(OHOS_ARCH STREQUAL "x86_64" OR CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     set_source_files_properties(
         n2n6/aes.c
-        PROPERTIES COMPILE_FLAGS "-std=c99 -fno-strict-aliasing -ffunction-sections -fdata-sections -maes"
+        PROPERTIES COMPILE_FLAGS "-std=gnu99 -fno-strict-aliasing -ffunction-sections -fdata-sections -maes"
     )
 endif()
 
