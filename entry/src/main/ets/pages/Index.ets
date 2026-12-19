@@ -1605,6 +1605,10 @@ struct Index {
     .barBackgroundColor('#FFFFFF')
     .onChange((index: number) => {
       this.currentTab = index;
+      if (index !== 3 && this.isEditing) {
+        this.isEditing = false;
+        this.editTip = '';
+      }
       if (index === 1) {
         this.refreshPeers();
       }
