@@ -50,14 +50,14 @@ set_source_files_properties(
     ${N2N6_SOURCES}
     n2n_runner.c
     tuntap_ohos.c
-    PROPERTIES COMPILE_FLAGS "-std=gnu99 -fno-strict-aliasing -ffunction-sections -fdata-sections"
+    PROPERTIES COMPILE_FLAGS "-O2 -std=gnu99 -fno-strict-aliasing -ffunction-sections -fdata-sections"
 )
 
 # x86_64 目标启用 -maes 以兼容 n2n6/aes.c 中的 AES-NI 内联指令
 if(OHOS_ARCH STREQUAL "x86_64" OR CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     set_source_files_properties(
         n2n6/aes.c
-        PROPERTIES COMPILE_FLAGS "-std=gnu99 -fno-strict-aliasing -ffunction-sections -fdata-sections -maes"
+        PROPERTIES COMPILE_FLAGS "-O2 -std=gnu99 -fno-strict-aliasing -ffunction-sections -fdata-sections -maes"
     )
 endif()
 

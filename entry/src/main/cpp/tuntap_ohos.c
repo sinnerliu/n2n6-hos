@@ -47,6 +47,11 @@ struct queued_frame {
 static struct arp_entry g_arp_cache[ARP_CACHE_SIZE];
 static struct ndp_entry g_ndp_cache[NDP_CACHE_SIZE];
 
+/* 1 槽 ARP 快缓存：走路由或连续传大文件时避免每次遍历 64 槽 */
+static int g_last_arp_valid = 0;
+static uint32_t g_last_arp_ip = 0;
+static uint8_t g_last_arp_mac[6];
+
 static struct queued_frame g_ctrl_queue[TX_QUEUE_SIZE];
 static int g_ctrl_head = 0;
 static int g_ctrl_tail = 0;
@@ -166,6 +171,9 @@ static void arp_update(uint32_t ip_net, const uint8_t mac[6]) {
     if (ip_net == 0 || (mac[0] & 0x01)) {
         return;
     }
+    if (g_last_arp_valid && g_last_arp_ip == ip_net) {
+        memcpy(g_last_arp_mac, mac, 6);
+    }
     time_t now = time(NULL);
     int free_idx = -1;
     int oldest_idx = 0;
@@ -216,9 +224,16 @@ static void arp_update(uint32_t ip_net, const uint8_t mac[6]) {
 }
 
 static int arp_lookup(uint32_t ip_net, uint8_t out_mac[6]) {
+    if (g_last_arp_valid && g_last_arp_ip == ip_net) {
+        memcpy(out_mac, g_last_arp_mac, 6);
+        return 1;
+    }
     for (int i = 0; i < ARP_CACHE_SIZE; i++) {
         if (g_arp_cache[i].valid && g_arp_cache[i].ip == ip_net) {
             memcpy(out_mac, g_arp_cache[i].mac, 6);
+            g_last_arp_valid = 1;
+            g_last_arp_ip = ip_net;
+            memcpy(g_last_arp_mac, g_arp_cache[i].mac, 6);
             return 1;
         }
     }
@@ -463,6 +478,7 @@ int tuntap_open(tuntap_dev *device, struct tuntap_config *config) {
 
     memset(g_arp_cache, 0, sizeof(g_arp_cache));
     memset(g_ndp_cache, 0, sizeof(g_ndp_cache));
+    g_last_arp_valid = 0;
     g_ctrl_head = g_ctrl_tail = 0;
     g_gw_prewarmed = 0;
 

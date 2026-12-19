@@ -149,8 +149,9 @@ int n2n_ohos_query_mgmt(char *out_buf, size_t out_size) {
         FD_ZERO(&rfds);
         FD_SET(fd, &rfds);
         struct timeval tv;
+        /* 首包等 80ms，收到内容后仅短等 20ms 收尾包；遇到 Supernodes 行立刻结束 */
         tv.tv_sec = 0;
-        tv.tv_usec = 180000; /* 180ms 内收齐所有回包 */
+        tv.tv_usec = (used == 0) ? 80000 : 20000;
         int rc = select(fd + 1, &rfds, NULL, NULL, &tv);
         if (rc <= 0) {
             break;
@@ -166,6 +167,11 @@ int n2n_ohos_query_mgmt(char *out_buf, size_t out_size) {
         memcpy(out_buf + used, tmp, copy_len);
         used += copy_len;
         out_buf[used] = '\0';
+
+        const char *sn_pos = strstr(out_buf, "Supernodes\n");
+        if (sn_pos && strchr(sn_pos + 11, '\n') != NULL) {
+            break;
+        }
     }
 
     close(fd);

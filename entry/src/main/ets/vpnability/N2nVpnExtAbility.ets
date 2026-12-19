@@ -22,6 +22,7 @@ export const EVENT_VPN_LOG = 'com.sinnerliu.n2n6hos.VPN_LOG';
 export const EVENT_VPN_STATS = 'com.sinnerliu.n2n6hos.VPN_STATS';
 export const EVENT_VPN_PEERS = 'com.sinnerliu.n2n6hos.VPN_PEERS';
 export const EVENT_VPN_QUERY_PEERS = 'com.sinnerliu.n2n6hos.VPN_QUERY_PEERS';
+export const EVENT_UI_VISIBILITY = 'com.sinnerliu.n2n6hos.UI_VISIBILITY';
 
 function formatRate(bytesPerSec: number): string {
   if (bytesPerSec < 1024) {
@@ -44,13 +45,17 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
   private currentProfileName: string = '默认配置';
   private currentVirtualIp: string = '';
   private connectedSince: number = 0;
+  private isUiVisible: boolean = true;
+  private isVpnRunning: boolean = false;
   private querySub: commonEventManager.CommonEventSubscriber | null = null;
+  private visibilitySub: commonEventManager.CommonEventSubscriber | null = null;
   private netConn: connection.NetConnection | null = null;
   private lastNetType: string = '';
 
   onCreate(want: Want): void {
     hilog.info(DOMAIN, TAG, 'N2nVpnExtAbility onCreate');
     this.registerPeerQueryListener();
+    this.registerVisibilityListener();
     this.registerNetWatcher();
     const profileJson = want.parameters?.['profile'] as string | undefined;
     let profile: N2nProfile = DEFAULT_PROFILE;
@@ -174,6 +179,49 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
     });
   }
 
+  private registerVisibilityListener(): void {
+    commonEventManager.createSubscriber({ events: [EVENT_UI_VISIBILITY] }, (err: BusinessError, sub) => {
+      if (err || !sub) {
+        return;
+      }
+      this.visibilitySub = sub;
+      commonEventManager.subscribe(sub, (_e: BusinessError, data) => {
+        const visible = (data.parameters?.['visible'] as boolean | undefined) ?? true;
+        this.isUiVisible = visible;
+        if (!this.isVpnRunning) {
+          return;
+        }
+        if (visible) {
+          this.startStatsLoop(false);
+          this.emitPeersFromMgmt();
+        } else {
+          // 后台/息屏时停掉高频定时器与广播，仅保留底层隧道与静态常驻通知
+          this.stopStatsLoop();
+          this.publishStaticRunningNotification();
+        }
+      });
+    });
+  }
+
+  private publishStaticRunningNotification(): void {
+    const req: notificationManager.NotificationRequest = {
+      id: NOTIFY_ID,
+      notificationSlotType: notificationManager.SlotType.CONTENT_INFORMATION,
+      isOngoing: true,
+      content: {
+        notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
+        normal: {
+          title: `n2n6 运行中 · ${this.currentProfileName}`,
+          text: '后台保活运行中',
+          additionalText: this.currentVirtualIp
+        }
+      }
+    };
+    notificationManager.publish(req).catch((err: BusinessError) => {
+      hilog.warn(DOMAIN, TAG, '更新后台静态通知失败: %{public}d', err.code);
+    });
+  }
+
   private publishRunningNotification(txSpeed: number, rxSpeed: number): void {
     const req: notificationManager.NotificationRequest = {
       id: NOTIFY_ID,
@@ -199,13 +247,21 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
     });
   }
 
-  private startStatsLoop(): void {
+  private startStatsLoop(resetStartTime: boolean = true): void {
     this.stopStatsLoop();
-    this.lastTxBytes = 0;
-    this.lastRxBytes = 0;
+    const initStats = n2nNative.getStats();
+    this.lastTxBytes = initStats.txBytes;
+    this.lastRxBytes = initStats.rxBytes;
     this.lastStatsTime = Date.now();
-    this.connectedSince = Date.now();
+    if (resetStartTime || this.connectedSince === 0) {
+      this.connectedSince = Date.now();
+    }
     this.tickCount = 0;
+
+    if (!this.isUiVisible) {
+      this.publishStaticRunningNotification();
+      return;
+    }
 
     this.publishRunningNotification(0, 0);
 
@@ -361,8 +417,10 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
           onStateChange: (state: string, detail: string): void => {
             this.emitState(state, detail);
             if (state === 'running') {
-              this.startStatsLoop();
+              this.isVpnRunning = true;
+              this.startStatsLoop(true);
             } else if (state === 'stopped' || state === 'error') {
+              this.isVpnRunning = false;
               this.stopStatsLoop();
               this.cancelRunningNotification();
             }
@@ -381,11 +439,16 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
 
   onDestroy(): void {
     hilog.info(DOMAIN, TAG, 'N2nVpnExtAbility onDestroy');
+    this.isVpnRunning = false;
     this.stopStatsLoop();
     this.cancelRunningNotification();
     if (this.querySub) {
       commonEventManager.unsubscribe(this.querySub, () => {});
       this.querySub = null;
+    }
+    if (this.visibilitySub) {
+      commonEventManager.unsubscribe(this.visibilitySub, () => {});
+      this.visibilitySub = null;
     }
     if (this.netConn) {
       this.netConn.unregister(() => {});
