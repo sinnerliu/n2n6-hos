@@ -2240,28 +2240,63 @@ void set_peer_operational( n2n_edge_t * eee,
         /* Peer not in pending_peers - check if already in known_peers (late REGISTER_ACK) */
         scan = find_peer_by_mac(eee->known_peers, mac);
         if (scan) {
-            /* Peer already operational. Check if we should upgrade to IPv4 (more reliable) */
+            /* 按节点(per-peer)粘性选路：IPv6 P2P 直连 > IPv4 P2P 直连 > 中继(PsP)
+             * 当前活跃的直连路径不因另一协议栈的冗余 REGISTER_ACK 强行切换，避免来回抖动。 */
+            time_t now = n2n_now();
+            time_t last_active = (scan->direct_seen > scan->last_seen) ? scan->direct_seen : scan->last_seen;
+            int is_p2p_active = (scan->last_connection_type == 2 && last_active > 0 && (now - last_active) < 20);
+            int in_cooldown = (scan->last_proto_switch > 0 && (now - scan->last_proto_switch) < 30);
             int current_is_ipv6 = (scan->sock6.family == AF_INET6 && scan->sock.family == 0);
+            int current_is_ipv4 = (scan->sock.family == AF_INET);
             int new_is_ipv4 = (peer->family == AF_INET);
-            
+            int new_is_ipv6 = (peer->family == AF_INET6);
+
             if (current_is_ipv6 && new_is_ipv4) {
-                /* Upgrade from IPv6 to IPv4 (better NAT traversal) */
-                scan->sock = *peer;
-                memset(&scan->sock6, 0, sizeof(n2n_sock_t));  /* Clear IPv6 completely */
-                scan->last_seen = n2n_now();
-                
-                char ip_buf[INET_ADDRSTRLEN] = "0.0.0.0";
-                if (scan->assigned_ip != 0) {
-                    struct in_addr a;
-                    a.s_addr = htonl(scan->assigned_ip);
-                    inet_ntop(AF_INET, &a, ip_buf, sizeof(ip_buf));
+                if (!is_p2p_active && !in_cooldown) {
+                    /* IPv6 已失联且不在冷却期，平滑回退到 IPv4 */
+                    scan->sock = *peer;
+                    memset(&scan->sock6, 0, sizeof(n2n_sock_t));
+                    scan->last_seen = now;
+                    scan->last_proto_switch = now;
+
+                    char ip_buf[INET_ADDRSTRLEN] = "0.0.0.0";
+                    if (scan->assigned_ip != 0) {
+                        struct in_addr a;
+                        a.s_addr = htonl(scan->assigned_ip);
+                        inet_ntop(AF_INET, &a, ip_buf, sizeof(ip_buf));
+                    }
+                    traceEvent( TRACE_NORMAL, "P2P fallback to IPv4 for %s [IP=%s] at %s (IPv6 idle)",
+                                macaddr_str( mac_buf, scan->mac_addr ), ip_buf,
+                                sock_to_cstr( sockbuf, peer ) );
+
+                    send_register( eee, peer );
+                } else {
+                    traceEvent( TRACE_DEBUG, "Keeping active IPv6 P2P for %s (sticky, ignoring IPv4 ACK)",
+                                macaddr_str(mac_buf, mac) );
                 }
-                traceEvent( TRACE_NORMAL, "P2P upgraded to IPv4 for %s [IP=%s] at %s (was IPv6)",
-                            macaddr_str( mac_buf, scan->mac_addr ), ip_buf,
-                            sock_to_cstr( sockbuf, peer ) );
-                
-                /* Send REGISTER to confirm new address */
-                send_register( eee, peer );
+            } else if (current_is_ipv4 && new_is_ipv6 && !in_cooldown) {
+                if (scan->last_connection_type != 2 || !is_p2p_active) {
+                    /* 当前为中继或 IPv4 已失联，升级到 IPv6 P2P 直连 */
+                    scan->sock6 = *peer;
+                    memset(&scan->sock, 0, sizeof(n2n_sock_t));
+                    scan->last_connection_type = 2;
+                    scan->last_seen = now;
+                    scan->direct_seen = now;
+                    scan->last_proto_switch = now;
+
+                    char ip_buf[INET_ADDRSTRLEN] = "0.0.0.0";
+                    if (scan->assigned_ip != 0) {
+                        struct in_addr a;
+                        a.s_addr = htonl(scan->assigned_ip);
+                        inet_ntop(AF_INET, &a, ip_buf, sizeof(ip_buf));
+                    }
+                    traceEvent( TRACE_NORMAL, "P2P switched to IPv6 for %s [IP=%s] at %s",
+                                macaddr_str( mac_buf, scan->mac_addr ), ip_buf,
+                                sock_to_cstr( sockbuf, peer ) );
+                } else {
+                    traceEvent( TRACE_DEBUG, "Keeping active IPv4 P2P for %s (sticky, ignoring IPv6 ACK)",
+                                macaddr_str(mac_buf, mac) );
+                }
             } else {
                 /* Already operational with same or better protocol - ignore duplicate REGISTER_ACK */
                 traceEvent( TRACE_DEBUG, "Ignoring duplicate REGISTER_ACK for %s (already operational via %s)",

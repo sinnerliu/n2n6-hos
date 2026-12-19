@@ -244,6 +244,7 @@ struct peer_info {
     uint8_t             register_retry_count; /* REGISTER retries after PROBE_ACK, max 3 */
     time_t              last_register_sent;   /* time last REGISTER was sent after PROBE_ACK */
     time_t              direct_seen;       /* time of last direct P2P communication with this peer; 0=never */
+    time_t              last_proto_switch; /* last IPv4/IPv6 switch time for sticky anti-flap */
     n2n_sock_t          temp_local_sock;   /* dynamically selected best local IP for this peer */
     uint8_t             temp_local_sock_valid; /* 1 if temp_local_sock is valid */
     uint8_t             psp_logged;        /* 1 if PsP message already printed for current state */
