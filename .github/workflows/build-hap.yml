@@ -36,9 +36,17 @@ jobs:
           hvigorw clean --no-daemon
           hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon
 
-      - name: 上传未签名 HAP 产物
+      - name: 重命名 HAP 为 n2n6.hap
+        run: |
+          mkdir -p dist
+          HAP_FILE=$(find . -path '*/build/default/outputs/*.hap' -o -path '*/build/default/outputs/*/*.hap' | head -n 1)
+          echo "找到构建产物: $HAP_FILE"
+          cp "$HAP_FILE" dist/n2n6.hap
+          ls -lh dist/n2n6.hap
+
+      - name: 上传 HAP 产物
         uses: actions/upload-artifact@v4
         with:
-          name: n2n6-hos-unsigned-hap
-          path: '**/build/default/outputs/**/*.hap'
+          name: n2n6
+          path: dist/n2n6.hap
           if-no-files-found: error
