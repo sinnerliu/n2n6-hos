@@ -13,7 +13,6 @@ import {
   formatIpv4Cidr,
   generateRandomMac,
   getCipherOption,
-  getTraceLevelLabel,
   parseEdgeConfToProfile
 } from '../model/N2nProfile';
 import { loadProfiles, saveProfiles } from '../model/ProfileStore';
@@ -1557,7 +1556,7 @@ struct Index {
                   .fontSize(12)
                   .fontColor(OHOS_TEXT_SECONDARY)
                   .width('100%')
-                Text(`加密：${getCipherOption(item.cipher).label}  ·  IP：${formatIpv4Cidr(item) || '未配置'}  ·  日志：${getTraceLevelLabel(item.traceLevel)}`)
+                Text(`加密：${getCipherOption(item.cipher).label}  ·  IP：${formatIpv4Cidr(item) || '未配置'}`)
                   .fontSize(12)
                   .fontColor(OHOS_TEXT_SECONDARY)
                   .width('100%')
