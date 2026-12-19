@@ -149,16 +149,20 @@ static void *edge_thread_entry(void *arg) {
 
     if (g_cfg.cipher[0] != '\0') {
         if (strcmp(g_cfg.cipher, "none") == 0) {
-            add_arg(argv, &argc, max_args, "-B1");
+            add_arg(argv, &argc, max_args, "-A1");
         } else if (strcmp(g_cfg.cipher, "tf") == 0 || strcmp(g_cfg.cipher, "twofish") == 0) {
-            add_arg(argv, &argc, max_args, "-B2");
+            add_arg(argv, &argc, max_args, "-A2");
         } else if (strcmp(g_cfg.cipher, "aes") == 0) {
-            add_arg(argv, &argc, max_args, "-B3");
+            add_arg(argv, &argc, max_args, "-A3");
         } else if (strcmp(g_cfg.cipher, "cc20") == 0) {
-            add_arg(argv, &argc, max_args, "-B4");
+            add_arg(argv, &argc, max_args, "-A4");
         } else if (strcmp(g_cfg.cipher, "speck") == 0) {
-            add_arg(argv, &argc, max_args, "-B5");
+            add_arg(argv, &argc, max_args, "-A5");
+        } else {
+            add_arg(argv, &argc, max_args, "-A4");
         }
+    } else {
+        add_arg(argv, &argc, max_args, "-A4");
     }
 
     if (g_cfg.ipv4[0] != '\0') {
@@ -173,7 +177,7 @@ static void *edge_thread_entry(void *arg) {
     }
 
     if (g_cfg.ipv6[0] != '\0') {
-        add_arg(argv, &argc, max_args, "-A");
+        add_arg(argv, &argc, max_args, "-y");
         add_arg(argv, &argc, max_args, g_cfg.ipv6);
     }
 
@@ -198,6 +202,15 @@ static void *edge_thread_entry(void *arg) {
         add_arg(argv, &argc, max_args, "-r");
     }
 
+    char cmd_log[512];
+    snprintf(cmd_log, sizeof(cmd_log),
+             "edge 参数: community=%s supernode=%s cipher=%s ipv4=%s ipv6=%s mtu=%d",
+             g_cfg.community, g_cfg.supernode,
+             g_cfg.cipher[0] ? g_cfg.cipher : "cc20",
+             g_cfg.ipv4[0] ? g_cfg.ipv4 : "-",
+             g_cfg.ipv6[0] ? g_cfg.ipv6 : "-",
+             g_cfg.mtu);
+    n2n_ohos_log(2, cmd_log);
     n2n_ohos_report_state("starting", "正在初始化 edge");
     g_edge_running = 1;
 

@@ -1,4 +1,6 @@
 export interface N2nProfile {
+  id: string;
+  name: string;
   community: string;
   key: string;
   cipher: string;
@@ -15,6 +17,30 @@ export interface N2nProfile {
   enableRouting: boolean;
 }
 
+export interface CipherOption {
+  value: string;
+  label: string;
+  flag: string;
+  requireKey: boolean;
+}
+
+export const CIPHER_OPTIONS: CipherOption[] = [
+  { value: 'cc20', label: 'ChaCha20 (-A4 默认)', flag: '-A4', requireKey: true },
+  { value: 'aes', label: 'AES-CBC (-A3)', flag: '-A3', requireKey: true },
+  { value: 'tf', label: 'Twofish (-A2)', flag: '-A2', requireKey: false },
+  { value: 'speck', label: 'Speck (-A5)', flag: '-A5', requireKey: true },
+  { value: 'none', label: '不加密 (-A1)', flag: '-A1', requireKey: false }
+];
+
+export function getCipherOption(cipher: string): CipherOption {
+  for (let i = 0; i < CIPHER_OPTIONS.length; i++) {
+    if (CIPHER_OPTIONS[i].value === cipher) {
+      return CIPHER_OPTIONS[i];
+    }
+  }
+  return CIPHER_OPTIONS[0];
+}
+
 export interface ParsedRoute {
   address: string;
   prefixLength: number;
@@ -24,9 +50,11 @@ export interface ParsedRoute {
 }
 
 export const DEFAULT_PROFILE: N2nProfile = {
+  id: 'default-profile',
+  name: '默认配置',
   community: 'mynetwork',
   key: '',
-  cipher: 'aes',
+  cipher: 'cc20',
   supernode: '127.0.0.1:7654',
   ipv4: '192.168.254.10/24',
   ipv6: '',
@@ -39,6 +67,48 @@ export const DEFAULT_PROFILE: N2nProfile = {
   enableCompress: false,
   enableRouting: false
 };
+
+export function createEmptyProfile(seq: number): N2nProfile {
+  return {
+    id: `profile-${Date.now()}-${seq}`,
+    name: `新配置 ${seq}`,
+    community: 'mynetwork',
+    key: '',
+    cipher: 'cc20',
+    supernode: '',
+    ipv4: '192.168.254.10/24',
+    ipv6: '',
+    defaultGateway: '192.168.254.1',
+    defaultGateway6: '',
+    enableDefaultRoute: false,
+    customRoutes: '',
+    mtu: 1380,
+    enableMulticast: false,
+    enableCompress: false,
+    enableRouting: false
+  };
+}
+
+export function cloneProfile(src: N2nProfile): N2nProfile {
+  return {
+    id: src.id,
+    name: src.name,
+    community: src.community,
+    key: src.key,
+    cipher: src.cipher,
+    supernode: src.supernode,
+    ipv4: src.ipv4,
+    ipv6: src.ipv6,
+    defaultGateway: src.defaultGateway,
+    defaultGateway6: src.defaultGateway6,
+    enableDefaultRoute: src.enableDefaultRoute,
+    customRoutes: src.customRoutes,
+    mtu: src.mtu,
+    enableMulticast: src.enableMulticast,
+    enableCompress: src.enableCompress,
+    enableRouting: src.enableRouting
+  };
+}
 
 export function splitCidr(cidr: string): [string, number] | null {
   const trimmed = cidr.trim();
