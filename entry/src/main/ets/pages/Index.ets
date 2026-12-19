@@ -23,6 +23,13 @@ const OHOS_DANGER = '#E84026';
 const OHOS_TEXT_PRIMARY = '#182431';
 const OHOS_TEXT_SECONDARY = '#667085';
 
+const CIPHER_SELECT_OPTIONS: SelectOption[] = CIPHER_OPTIONS.map((opt): SelectOption => {
+  return { value: opt.label };
+});
+const TRACE_SELECT_OPTIONS: SelectOption[] = TRACE_LEVEL_OPTIONS.map((opt): SelectOption => {
+  return { value: opt.label };
+});
+
 @Entry
 @Component
 struct Index {
@@ -634,7 +641,7 @@ struct Index {
             if (this.showMoreSettings) {
               Column({ space: 6 }) {
                 Text('加密方式').fontSize(12).fontColor(OHOS_TEXT_SECONDARY).alignSelf(ItemAlign.Start)
-                Select(CIPHER_OPTIONS.map((opt) => ({ value: opt.label })))
+                Select(CIPHER_SELECT_OPTIONS)
                   .selected(this.editCipherIndex)
                   .value(CIPHER_OPTIONS[this.editCipherIndex].label)
                   .width('100%')
@@ -765,7 +772,7 @@ struct Index {
 
               Column({ space: 6 }) {
                 Text('消息级别').fontSize(12).fontColor(OHOS_TEXT_SECONDARY).alignSelf(ItemAlign.Start)
-                Select(TRACE_LEVEL_OPTIONS.map((opt) => ({ value: opt.label })))
+                Select(TRACE_SELECT_OPTIONS)
                   .selected(this.editTraceLevelIndex)
                   .value(TRACE_LEVEL_OPTIONS[this.editTraceLevelIndex].label)
                   .width('100%')
