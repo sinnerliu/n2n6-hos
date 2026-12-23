@@ -809,7 +809,7 @@ struct Index {
 
   private showAboutDialog(): void {
     AlertDialog.show({
-      title: '关于 n2n box',
+      title: '关于 n2nbox',
       message: '基于 HarmonyOS 的轻量级 n2n 组网客户端，支持 v26（双栈）与 v2（v2.8.2）双内核切换、ARM64 硬件 AES 加速、自定义子网路由、实时网速与设备列表查看。\n\n内核来源：\n• v26：https://github.com/sinnerliu/n2n6\n• v2：https://github.com/lucktu/cnn2n/tree/v2.8.2_r558_7e32ff0',
       autoCancel: true,
       confirm: {
@@ -824,7 +824,7 @@ struct Index {
     Column() {
       // 顶部标题栏
       Row() {
-        Text('n2n box')
+        Text('n2nbox')
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor(OHOS_TEXT_PRIMARY)

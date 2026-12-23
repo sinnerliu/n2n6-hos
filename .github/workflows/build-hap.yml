@@ -41,7 +41,7 @@ jobs:
           mkdir -p dist
           BUILD_DATE=$(TZ=Asia/Shanghai date +'%Y%m%d')
           SHORT_SHA=$(git rev-parse --short HEAD)
-          HAP_BASE="n2n6-hos-${BUILD_DATE}-${SHORT_SHA}-unsigned"
+          HAP_BASE="n2nbox-${BUILD_DATE}-${SHORT_SHA}-unsigned"
           HAP_FILE=$(find . -path '*/build/default/outputs/*.hap' -o -path '*/build/default/outputs/*/*.hap' | head -n 1)
           echo "找到构建产物: $HAP_FILE"
           cp "$HAP_FILE" "dist/${HAP_BASE}.hap"
