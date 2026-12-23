@@ -132,7 +132,7 @@ typedef struct ether_hdr ether_hdr_t;
 #include <assert.h>
 #include <sys/stat.h>
 #include <stdint.h>
-#ifdef N2N_HAVE_AES
+#if defined(N2N_HAVE_AES) && !defined(__OHOS__)
 #include <openssl/opensslv.h>
 #include <openssl/crypto.h>
 #endif
