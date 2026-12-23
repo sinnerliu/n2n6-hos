@@ -17,6 +17,7 @@ export interface EdgeConfig {
   enableMulticast?: boolean;
   enableCompress?: boolean;
   enableRouting?: boolean;
+  headerEncryption?: boolean;
 }
 
 export interface EdgeCallbacks {

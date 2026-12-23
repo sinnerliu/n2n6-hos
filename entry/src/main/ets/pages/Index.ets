@@ -58,7 +58,7 @@ interface ParsedMgmtInfo {
   supernodeInfo: string;
 }
 
-function parseMgmtOutput(raw: string): ParsedMgmtInfo {
+function parseMgmtOutput(raw: string, version: string = 'v26'): ParsedMgmtInfo {
   const result: ParsedMgmtInfo = {
     peers: [],
     p2pCount: 0,
@@ -88,7 +88,8 @@ function parseMgmtOutput(raw: string): ParsedMgmtInfo {
       section = 'SN';
       continue;
     }
-    if (line.startsWith('community:') || line.startsWith('id ') || line.startsWith('---')) {
+    if (line.startsWith('community:') || line.startsWith('id ') || line.startsWith('---') ||
+        line.startsWith('uptime ') || line.startsWith('transop ') || line.startsWith('Type "help"')) {
       continue;
     }
 
@@ -105,14 +106,21 @@ function parseMgmtOutput(raw: string): ParsedMgmtInfo {
         const mac = parts[1];
         const virtIp = parts[2];
         const wanIp = parts[3];
-        const version = parts.length >= 5 ? parts[4] : '-';
-        const osName = parts.length >= 6 ? parts.slice(5).join(' ') : '-';
+        let verStr = '-';
+        let osName = '-';
+        if (version === 'v2') {
+          verStr = 'v2.8.2';
+          osName = parts.length >= 5 ? `lseen ${parts[4]}s` : '-';
+        } else {
+          verStr = parts.length >= 5 ? parts[4] : '-';
+          osName = parts.length >= 6 ? parts.slice(5).join(' ') : '-';
+        }
         result.peers.push({
           id: `${section}_${mac}_${virtIp}`,
           mac: mac,
           virtIp: virtIp,
           wanIp: wanIp,
-          version: version,
+          version: verStr,
           osName: osName,
           mode: section
         });
@@ -142,6 +150,7 @@ struct Index {
   @State showMoreSettings: boolean = false;
   @State editId: string = '';
   @State editName: string = '';
+  @State editVersion: string = 'v26';
   @State editSupernode: string = '';
   @State editSupernode2: string = '';
   @State editCommunity: string = '';
@@ -161,6 +170,8 @@ struct Index {
   @State editCustomRoutes: string = '';
   @State editEnableRouting: boolean = true;
   @State editEnableMulticast: boolean = false;
+  @State editHeaderEncryption: boolean = false;
+  @State editEnableCompress: boolean = false;
   @State editTraceLevelIndex: number = 2;
   @State editTip: string = '';
 
@@ -389,7 +400,8 @@ struct Index {
       this.peersSubscriber = sub;
       commonEventManager.subscribe(sub, (_e: BusinessError, data) => {
         const raw = (data.parameters?.['raw'] as string | undefined) ?? '';
-        const parsed = parseMgmtOutput(raw);
+        const ver = (data.parameters?.['version'] as string | undefined) ?? this.getActiveProfile().version;
+        const parsed = parseMgmtOutput(raw, ver);
         this.peers = parsed.peers;
         this.p2pCount = parsed.p2pCount;
         this.pspCount = parsed.pspCount;
@@ -430,6 +442,7 @@ struct Index {
     this.showMoreSettings = false;
     this.editId = target.id;
     this.editName = target.name;
+    this.editVersion = target.version === 'v2' ? 'v2' : 'v26';
     this.editSupernode = target.supernode;
     this.editSupernode2 = target.supernode2;
     this.editCommunity = target.community;
@@ -449,6 +462,8 @@ struct Index {
     this.editCustomRoutes = target.customRoutes;
     this.editEnableRouting = target.enableRouting;
     this.editEnableMulticast = target.enableMulticast;
+    this.editHeaderEncryption = target.headerEncryption;
+    this.editEnableCompress = target.enableCompress;
     this.editTraceLevelIndex = this.getTraceIndex(target.traceLevel);
     this.editTip = '';
     this.isEditing = true;
@@ -482,6 +497,7 @@ struct Index {
     const updated: N2nProfile = {
       id: this.editId,
       name: name,
+      version: this.editVersion === 'v2' ? 'v2' : 'v26',
       community: community,
       key: this.editKey,
       cipher: cipherOpt.value,
@@ -501,8 +517,9 @@ struct Index {
       customRoutes: this.editCustomRoutes,
       mtu: Number.isNaN(mtuVal) || mtuVal <= 0 ? 1290 : mtuVal,
       enableMulticast: this.editEnableMulticast,
-      enableCompress: false,
-      enableRouting: this.editEnableRouting
+      enableCompress: this.editEnableCompress,
+      enableRouting: this.editEnableRouting,
+      headerEncryption: this.editHeaderEncryption
     };
 
     if (this.isCreating) {
@@ -623,7 +640,8 @@ struct Index {
   private buildEdgeConfText(profile: N2nProfile): string {
     const lines: string[] = [];
     const cipherOpt = getCipherOption(profile.cipher);
-    lines.push(`# n2n6 配置文件: ${profile.name}`);
+    lines.push(`# n2n 配置文件: ${profile.name}`);
+    lines.push(`# n2n_version: ${profile.version === 'v2' ? 'v2' : 'v26'}`);
     lines.push('-f');
     lines.push(`-c=${profile.community}`);
     if (profile.key.length > 0) {
@@ -662,6 +680,12 @@ struct Index {
     }
     if (profile.enableMulticast) {
       lines.push('-E');
+    }
+    if (profile.version === 'v2' && profile.headerEncryption) {
+      lines.push('-H');
+    }
+    if (profile.version === 'v2' && profile.enableCompress) {
+      lines.push('-z1');
     }
     if (profile.defaultGateway.trim().length > 0 && profile.enableDefaultRoute) {
       lines.push(`-R=0.0.0.0/1,${profile.defaultGateway.trim()}`);
@@ -788,7 +812,7 @@ struct Index {
     Column() {
       // 顶部标题栏
       Row() {
-        Text('n2n6')
+        Text('n2n')
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor(OHOS_TEXT_PRIMARY)
@@ -932,9 +956,9 @@ struct Index {
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .width('100%')
-              Text(getCipherOption(this.getActiveProfile().cipher).label)
+              Text(`${this.getActiveProfile().version.toUpperCase()} · ${getCipherOption(this.getActiveProfile().cipher).label}`)
                 .fontSize(11)
-                .fontColor(OHOS_BLUE)
+                .fontColor(this.getActiveProfile().version === 'v2' ? '#027A48' : OHOS_BLUE)
                 .width('100%')
             }
             .layoutWeight(1)
@@ -1095,7 +1119,7 @@ struct Index {
             .fontSize(16)
             .fontWeight(FontWeight.Medium)
             .fontColor(OHOS_TEXT_PRIMARY)
-          Text('已通过管理端口 5664 查询，稍后点“刷新”重试')
+          Text(`已通过管理端口 ${this.getActiveProfile().version === 'v2' ? '5644' : '5664'} 查询，稍后点“刷新”重试`)
             .fontSize(12)
             .fontColor(OHOS_TEXT_SECONDARY)
         }
@@ -1231,11 +1255,36 @@ struct Index {
           }
 
           Column({ space: 12 }) {
-            Text('基础连接 (n2n6)')
+            Text('基础连接')
               .fontSize(14)
               .fontWeight(FontWeight.Medium)
               .fontColor(OHOS_BLUE)
               .alignSelf(ItemAlign.Start)
+
+            Column({ space: 6 }) {
+              Text('内核版本')
+                .fontSize(12)
+                .fontColor(OHOS_TEXT_SECONDARY)
+                .alignSelf(ItemAlign.Start)
+              Row({ space: 8 }) {
+                Button('v26 (n2n6 双栈)')
+                  .layoutWeight(1)
+                  .height(36)
+                  .fontSize(13)
+                  .fontColor(this.editVersion === 'v26' ? '#FFFFFF' : OHOS_TEXT_PRIMARY)
+                  .backgroundColor(this.editVersion === 'v26' ? OHOS_BLUE : '#F1F3F5')
+                  .onClick(() => { this.editVersion = 'v26'; })
+                Button('v2 (v2.8.2)')
+                  .layoutWeight(1)
+                  .height(36)
+                  .fontSize(13)
+                  .fontColor(this.editVersion === 'v2' ? '#FFFFFF' : OHOS_TEXT_PRIMARY)
+                  .backgroundColor(this.editVersion === 'v2' ? OHOS_BLUE : '#F1F3F5')
+                  .onClick(() => { this.editVersion = 'v2'; })
+              }
+              .width('100%')
+            }
+            .width('100%')
 
             this.FormField('配置名称', '例如：家里 / 公司', this.editName, (v) => { this.editName = v; })
             this.FormField('中心节点', 'host:port，例如 1.2.3.4:10084', this.editSupernode,
@@ -1329,45 +1378,67 @@ struct Index {
               }
               .width('100%')
 
-              this.FormField('IPv6 地址/前缀（可选）', '例如 fd00::10/64', this.editIpv6,
-                (v) => { this.editIpv6 = v; })
+              if (this.editVersion === 'v26') {
+                this.FormField('IPv6 地址/前缀（可选）', '例如 fd00::10/64', this.editIpv6,
+                  (v) => { this.editIpv6 = v; })
 
-              Column({ space: 6 }) {
-                Text('中心节点 DNS 地址族')
-                  .fontSize(12)
-                  .fontColor(OHOS_TEXT_SECONDARY)
-                  .alignSelf(ItemAlign.Start)
-                Row({ space: 8 }) {
-                  Button('自动')
-                    .layoutWeight(1)
-                    .height(34)
-                    .fontSize(13)
-                    .fontColor(this.editIpFamily === 0 ? '#FFFFFF' : OHOS_TEXT_PRIMARY)
-                    .backgroundColor(this.editIpFamily === 0 ? OHOS_BLUE : '#F1F3F5')
-                    .onClick(() => { this.editIpFamily = 0; })
-                  Button('IPv4')
-                    .layoutWeight(1)
-                    .height(34)
-                    .fontSize(13)
-                    .fontColor(this.editIpFamily === 4 ? '#FFFFFF' : OHOS_TEXT_PRIMARY)
-                    .backgroundColor(this.editIpFamily === 4 ? OHOS_BLUE : '#F1F3F5')
-                    .onClick(() => { this.editIpFamily = 4; })
-                  Button('IPv6')
-                    .layoutWeight(1)
-                    .height(34)
-                    .fontSize(13)
-                    .fontColor(this.editIpFamily === 6 ? '#FFFFFF' : OHOS_TEXT_PRIMARY)
-                    .backgroundColor(this.editIpFamily === 6 ? OHOS_BLUE : '#F1F3F5')
-                    .onClick(() => { this.editIpFamily = 6; })
+                Column({ space: 6 }) {
+                  Text('中心节点 DNS 地址族')
+                    .fontSize(12)
+                    .fontColor(OHOS_TEXT_SECONDARY)
+                    .alignSelf(ItemAlign.Start)
+                  Row({ space: 8 }) {
+                    Button('自动')
+                      .layoutWeight(1)
+                      .height(34)
+                      .fontSize(13)
+                      .fontColor(this.editIpFamily === 0 ? '#FFFFFF' : OHOS_TEXT_PRIMARY)
+                      .backgroundColor(this.editIpFamily === 0 ? OHOS_BLUE : '#F1F3F5')
+                      .onClick(() => { this.editIpFamily = 0; })
+                    Button('IPv4')
+                      .layoutWeight(1)
+                      .height(34)
+                      .fontSize(13)
+                      .fontColor(this.editIpFamily === 4 ? '#FFFFFF' : OHOS_TEXT_PRIMARY)
+                      .backgroundColor(this.editIpFamily === 4 ? OHOS_BLUE : '#F1F3F5')
+                      .onClick(() => { this.editIpFamily = 4; })
+                    Button('IPv6')
+                      .layoutWeight(1)
+                      .height(34)
+                      .fontSize(13)
+                      .fontColor(this.editIpFamily === 6 ? '#FFFFFF' : OHOS_TEXT_PRIMARY)
+                      .backgroundColor(this.editIpFamily === 6 ? OHOS_BLUE : '#F1F3F5')
+                      .onClick(() => { this.editIpFamily = 6; })
+                  }
+                  .width('100%')
+                }
+                .width('100%')
+              } else {
+                Row() {
+                  Text('报头加密 (-H)').fontSize(14).fontColor(OHOS_TEXT_PRIMARY)
+                  Blank()
+                  Toggle({ type: ToggleType.Switch, isOn: this.editHeaderEncryption })
+                    .selectedColor(OHOS_BLUE)
+                    .onChange((isOn: boolean) => { this.editHeaderEncryption = isOn; })
+                }
+                .width('100%')
+
+                Row() {
+                  Text('LZO 压缩 (-z1)').fontSize(14).fontColor(OHOS_TEXT_PRIMARY)
+                  Blank()
+                  Toggle({ type: ToggleType.Switch, isOn: this.editEnableCompress })
+                    .selectedColor(OHOS_BLUE)
+                    .onChange((isOn: boolean) => { this.editEnableCompress = isOn; })
                 }
                 .width('100%')
               }
-              .width('100%')
 
               this.FormField('网关 IP', '例如 192.168.163.8', this.editDefaultGateway,
                 (v) => { this.editDefaultGateway = v; })
-              this.FormField('IPv6 网关（可选）', '例如 fd00::1', this.editDefaultGateway6,
-                (v) => { this.editDefaultGateway6 = v; })
+              if (this.editVersion === 'v26') {
+                this.FormField('IPv6 网关（可选）', '例如 fd00::1', this.editDefaultGateway6,
+                  (v) => { this.editDefaultGateway6 = v; })
+              }
               this.FormField('DNS 服务器 IP（可选）', '隧道内 DNS，留空则沿用系统 DNS', this.editDnsServer,
                 (v) => { this.editDnsServer = v; })
 
@@ -1521,10 +1592,19 @@ struct Index {
                         color: item.id === this.activeProfileId ? OHOS_BLUE : '#C0C6D0'
                       })
                     Column({ space: 2 }) {
-                      Text(item.name)
-                        .fontSize(16)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor(OHOS_TEXT_PRIMARY)
+                      Row({ space: 6 }) {
+                        Text(item.name)
+                          .fontSize(16)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(OHOS_TEXT_PRIMARY)
+                        Text(item.version === 'v2' ? 'v2' : 'v26')
+                          .fontSize(10)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(item.version === 'v2' ? '#027A48' : OHOS_BLUE)
+                          .backgroundColor(item.version === 'v2' ? '#ECFDF3' : OHOS_BLUE_SOFT)
+                          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                          .borderRadius(6)
+                      }
                       Text(item.id === this.activeProfileId ? '当前选中配置' : '点击选中此配置')
                         .fontSize(11)
                         .fontColor(item.id === this.activeProfileId ? OHOS_BLUE : '#98A2B3')
@@ -1589,7 +1669,7 @@ struct Index {
                 width: item.id === this.activeProfileId ? 1.5 : 0,
                 color: OHOS_BLUE
               })
-            }, (item: N2nProfile) => `${item.id}_${item.name}_${item.cipher}_${item.supernode}_${item.ipv4}_${item.netmask}_${item.traceLevel}_${item.id === this.activeProfileId}`)
+            }, (item: N2nProfile) => `${item.id}_${item.version}_${item.name}_${item.cipher}_${item.supernode}_${item.ipv4}_${item.netmask}_${item.traceLevel}_${item.id === this.activeProfileId}`)
           }
           .padding({ left: 16, right: 16, bottom: 20 })
         }

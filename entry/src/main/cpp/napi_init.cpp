@@ -248,6 +248,7 @@ static napi_value StartEdge(napi_env env, napi_callback_info info) {
     cfg.enable_multicast = GetBoolProp(env, args[0], "enableMulticast", false) ? 1 : 0;
     cfg.enable_compress = GetBoolProp(env, args[0], "enableCompress", false) ? 1 : 0;
     cfg.enable_routing = GetBoolProp(env, args[0], "enableRouting", false) ? 1 : 0;
+    cfg.header_encryption = GetBoolProp(env, args[0], "headerEncryption", false) ? 1 : 0;
 
     ReleaseTsfns();
     if (argc >= 3) {
@@ -333,16 +334,16 @@ static napi_value Init(napi_env env, napi_value exports) {
 }
 EXTERN_C_END
 
-static napi_module n2nOhosModule = {
+static napi_module n2nV26Module = {
     .nm_version = 1,
     .nm_flags = 0,
     .nm_filename = nullptr,
     .nm_register_func = Init,
-    .nm_modname = "n2n_ohos",
+    .nm_modname = "n2n_v26",
     .nm_priv = nullptr,
     .reserved = {0},
 };
 
-extern "C" __attribute__((constructor)) void RegisterN2nOhosModule(void) {
-    napi_module_register(&n2nOhosModule);
+extern "C" __attribute__((constructor)) void RegisterN2nV26Module(void) {
+    napi_module_register(&n2nV26Module);
 }

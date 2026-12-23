@@ -1,6 +1,7 @@
 export interface N2nProfile {
   id: string;
   name: string;
+  version: string;     // 'v26' | 'v2'
   community: string;
   key: string;
   cipher: string;
@@ -8,20 +9,21 @@ export interface N2nProfile {
   supernode2: string;
   ipv4: string;        // 支持纯 IP（配合 netmask）或 CIDR
   netmask: string;     // 例如 255.255.255.0
-  ipv6: string;        // 例如 fd00::10/64
+  ipv6: string;        // 例如 fd00::10/64 (仅 v26)
   defaultGateway: string;
   defaultGateway6: string;
   dnsServer: string;   // DNS 服务器 IP（可选，支持逗号分隔多个）
   mac: string;         // 固定 MAC（可选）
-  ipFamily: number;    // 0: 自动, 4: IPv4, 6: IPv6
+  ipFamily: number;    // 0: 自动, 4: IPv4, 6: IPv6 (仅 v26)
   localPort: number;   // 0: 随机
   traceLevel: number;  // 0: 错误, 1: 警告, 2: 常规, 3: 信息, 4: 调试
   enableDefaultRoute: boolean;
   customRoutes: string;
   mtu: number;
   enableMulticast: boolean;
-  enableCompress: boolean;
+  enableCompress: boolean;   // v2: -z1 LZO 压缩
   enableRouting: boolean;
+  headerEncryption: boolean; // v2: -H 报头加密
 }
 
 export interface CipherOption {
@@ -90,6 +92,7 @@ export function generateRandomMac(): string {
 export const DEFAULT_PROFILE: N2nProfile = {
   id: 'default-profile',
   name: '默认配置',
+  version: 'v26',
   community: 'mynetwork',
   key: '',
   cipher: 'cc20',
@@ -110,13 +113,15 @@ export const DEFAULT_PROFILE: N2nProfile = {
   mtu: 1290,
   enableMulticast: false,
   enableCompress: false,
-  enableRouting: true
+  enableRouting: true,
+  headerEncryption: false
 };
 
 export function createEmptyProfile(seq: number): N2nProfile {
   return {
     id: `profile-${Date.now()}-${seq}`,
     name: `新配置 ${seq}`,
+    version: 'v26',
     community: 'mynetwork',
     key: '',
     cipher: 'cc20',
@@ -137,7 +142,8 @@ export function createEmptyProfile(seq: number): N2nProfile {
     mtu: 1290,
     enableMulticast: false,
     enableCompress: false,
-    enableRouting: true
+    enableRouting: true,
+    headerEncryption: false
   };
 }
 
@@ -156,6 +162,7 @@ export function normalizeProfile(raw: Partial<N2nProfile>): N2nProfile {
   return {
     id: raw.id ?? `profile-${Date.now()}`,
     name: raw.name ?? '未命名配置',
+    version: raw.version === 'v2' ? 'v2' : 'v26',
     community: raw.community ?? 'mynetwork',
     key: raw.key ?? '',
     cipher: raw.cipher ?? 'cc20',
@@ -176,7 +183,8 @@ export function normalizeProfile(raw: Partial<N2nProfile>): N2nProfile {
     mtu: raw.mtu && raw.mtu > 0 ? raw.mtu : 1290,
     enableMulticast: raw.enableMulticast ?? false,
     enableCompress: raw.enableCompress ?? false,
-    enableRouting: raw.enableRouting ?? true
+    enableRouting: raw.enableRouting ?? true,
+    headerEncryption: raw.headerEncryption ?? false
   };
 }
 
@@ -382,6 +390,10 @@ export function parseEdgeConfToProfile(confText: string, seq: number): N2nProfil
       if (m && m[1].trim().length > 0) {
         p.name = m[1].trim();
       }
+      const vm = line.match(/n2n_version\s*[:：]\s*(v26|v2)/i);
+      if (vm) {
+        p.version = vm[1].toLowerCase() === 'v2' ? 'v2' : 'v26';
+      }
       continue;
     }
     const parts = line.split(/\s+/);
@@ -398,6 +410,11 @@ export function parseEdgeConfToProfile(confText: string, seq: number): N2nProfil
       continue;
     } else if (tok === '-r') {
       p.enableRouting = true;
+    } else if (tok === '-H') {
+      p.headerEncryption = true;
+      p.version = 'v2';
+    } else if (tok === '-z' || tok === '-z1') {
+      p.enableCompress = true;
     } else if (tok === '-E') {
       p.enableMulticast = true;
     } else if (tok === '-4') {

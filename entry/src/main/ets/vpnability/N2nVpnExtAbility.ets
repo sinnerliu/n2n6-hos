@@ -3,7 +3,8 @@ import { Want } from '@kit.AbilityKit';
 import { commonEventManager, BusinessError } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import n2nNative from 'libn2n_ohos.so';
+import n2nV26 from 'libn2n_v26.so';
+import n2nV2 from 'libn2n_v2.so';
 import {
   N2nProfile,
   DEFAULT_PROFILE,
@@ -14,7 +15,7 @@ import {
 } from '../model/N2nProfile';
 
 const DOMAIN = 0xFF00;
-const TAG = 'N2N6_VPN';
+const TAG = 'N2N6_TUN';
 const NOTIFY_ID = 2026;
 
 export const EVENT_VPN_STATE = 'com.sinnerliu.n2n6hos.VPN_STATE';
@@ -34,9 +35,10 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
   private tickCount: number = 0;
   private currentProfileName: string = '默认配置';
   private currentVirtualIp: string = '';
+  private currentVersion: string = 'v26';
   private connectedSince: number = 0;
   private isUiVisible: boolean = true;
-  private isVpnRunning: boolean = false;
+  private isTunnelRunning: boolean = false;
   private querySub: commonEventManager.CommonEventSubscriber | null = null;
   private visibilitySub: commonEventManager.CommonEventSubscriber | null = null;
   private netConn: connection.NetConnection | null = null;
@@ -56,7 +58,20 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
         hilog.error(DOMAIN, TAG, '解析配置失败，使用默认配置');
       }
     }
-    this.startVpn(profile);
+    this.startTunnel(profile);
+  }
+
+  private getNativeStats() {
+    return this.currentVersion === 'v2' ? n2nV2.getStats() : n2nV26.getStats();
+  }
+
+  private queryNativeMgmt(): string {
+    return this.currentVersion === 'v2' ? n2nV2.queryMgmt() : n2nV26.queryMgmt();
+  }
+
+  private stopNativeEdge(): void {
+    n2nV26.stopEdge();
+    n2nV2.stopEdge();
   }
 
   private emitState(state: string, detail: string): void {
@@ -78,9 +93,7 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
         level: level,
         msg: msg
       }
-    }, (_err: BusinessError) => {
-      // 忽略日志广播异常
-    });
+    }, (_err: BusinessError) => {});
   }
 
   private emitStats(txSpeed: number, rxSpeed: number, txTotal: number, rxTotal: number, uptimeSec: number): void {
@@ -92,9 +105,7 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
         rxTotal: rxTotal,
         uptimeSec: uptimeSec
       }
-    }, (_err: BusinessError) => {
-      // 忽略统计广播异常
-    });
+    }, (_err: BusinessError) => {});
   }
 
   private getNetTypeLabel(caps: connection.NetCapabilities): string {
@@ -129,7 +140,7 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
       });
       this.netConn.on('netAvailable', () => {
         if (this.lastNetType.length > 0) {
-          this.emitLog(2, `物理网络已就绪（${this.lastNetType}），保持 n2n6 隧道运行`);
+          this.emitLog(2, `物理网络已就绪（${this.lastNetType}），保持隧道运行`);
         }
       });
       this.netConn.register((err: BusinessError) => {
@@ -137,24 +148,19 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
           hilog.warn(DOMAIN, TAG, '注册网络切换监听失败: %{public}d %{public}s', err.code, err.message);
         }
       });
-    } catch (_err) {
-      // 忽略监听注册异常
-    }
+    } catch (_err) {}
   }
 
   private emitPeersFromMgmt(): void {
     try {
-      const raw = n2nNative.queryMgmt();
+      const raw = this.queryNativeMgmt();
       commonEventManager.publish(EVENT_VPN_PEERS, {
         parameters: {
-          raw: raw
+          raw: raw,
+          version: this.currentVersion
         }
-      }, (_err: BusinessError) => {
-        // 忽略设备列表广播异常
-      });
-    } catch (_err) {
-      // 忽略查询异常
-    }
+      }, (_err: BusinessError) => {});
+    } catch (_err) {}
   }
 
   private registerPeerQueryListener(): void {
@@ -178,14 +184,13 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
       commonEventManager.subscribe(sub, (_e: BusinessError, data) => {
         const visible = (data.parameters?.['visible'] as boolean | undefined) ?? true;
         this.isUiVisible = visible;
-        if (!this.isVpnRunning) {
+        if (!this.isTunnelRunning) {
           return;
         }
         if (visible) {
           this.startStatsLoop(false);
           this.emitPeersFromMgmt();
         } else {
-          // 后台/息屏时停掉高频定时器与广播，仅保留底层隧道与静态常驻通知
           this.stopStatsLoop();
         }
       });
@@ -200,8 +205,8 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
       content: {
         notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
         normal: {
-          title: `n2n6 运行中 · ${this.currentProfileName}`,
-          text: 'VPN 隧道已连接',
+          title: `n2n 运行中 (${this.currentVersion}) · ${this.currentProfileName}`,
+          text: '组网隧道已连接',
           additionalText: this.currentVirtualIp
         }
       }
@@ -219,7 +224,7 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
 
   private startStatsLoop(resetStartTime: boolean = true): void {
     this.stopStatsLoop();
-    const initStats = n2nNative.getStats();
+    const initStats = this.getNativeStats();
     this.lastTxBytes = initStats.txBytes;
     this.lastRxBytes = initStats.rxBytes;
     this.lastStatsTime = Date.now();
@@ -235,7 +240,7 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
     this.statsTimer = setInterval(() => {
       const now = Date.now();
       const dt = Math.max(0.2, (now - this.lastStatsTime) / 1000);
-      const s = n2nNative.getStats();
+      const s = this.getNativeStats();
       const txSpeed = Math.max(0, (s.txBytes - this.lastTxBytes) / dt);
       const rxSpeed = Math.max(0, (s.rxBytes - this.lastRxBytes) / dt);
       const uptimeSec = this.connectedSince > 0 ? Math.floor((now - this.connectedSince) / 1000) : 0;
@@ -247,7 +252,6 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
 
       this.emitStats(txSpeed, rxSpeed, s.txBytes, s.rxBytes, uptimeSec);
 
-      // 每 3 秒更新一次设备列表（通知栏保持静态不刷新）
       if (this.tickCount % 3 === 0) {
         this.emitPeersFromMgmt();
       }
@@ -261,11 +265,12 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
     }
   }
 
-  private startVpn(profile: N2nProfile): void {
+  private startTunnel(profile: N2nProfile): void {
     this.vpnConn = vpnExtension.createVpnConnection(this.context);
 
     const ipv4Cidr = formatIpv4Cidr(profile);
     this.currentProfileName = profile.name || '默认配置';
+    this.currentVersion = profile.version === 'v2' ? 'v2' : 'v26';
     this.currentVirtualIp = ipv4Cidr || profile.ipv6 || '';
 
     const addresses: vpnExtension.LinkAddress[] = [];
@@ -276,22 +281,22 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
         prefixLength: v4[1]
       });
     }
-    const v6 = splitCidr(profile.ipv6);
-    if (v6) {
-      addresses.push({
-        address: { address: v6[0], family: 2 },
-        prefixLength: v6[1]
-      });
+    if (this.currentVersion === 'v26') {
+      const v6 = splitCidr(profile.ipv6);
+      if (v6) {
+        addresses.push({
+          address: { address: v6[0], family: 2 },
+          prefixLength: v6[1]
+        });
+      }
     }
 
     if (addresses.length === 0) {
-      this.emitState('error', '请至少配置一个有效的 IPv4 或 IPv6 虚拟地址');
+      this.emitState('error', '请至少配置一个有效的虚拟 IP 地址');
       return;
     }
 
     const parsedRoutes = buildRoutesFromProfile(profile);
-    // 鸿蒙内核 RouteInfo 的 gateway 置空并设 hasGateway: false，确保所有匹配网段都稳定进入 vpn-tun；
-    // 真正的 n2n 下一跳网关（含自定义子网 via 网关）通过 routes 参数传递给用户态 tuntap_ohos.c 处理。
     const routes: vpnExtension.RouteInfo[] = parsedRoutes.map((r) => {
       const info: vpnExtension.RouteInfo = {
         interface: 'vpn-tun',
@@ -318,7 +323,7 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
       }
     }
     const routeSpecs = routeSpecList.join(';');
-    this.emitLog(2, `下发 VPN 路由(${routes.length}): ${routeLogList.join(', ') || '无'}`);
+    this.emitLog(2, `[${this.currentVersion}] 下发路由(${routes.length}): ${routeLogList.join(', ') || '无'}`);
 
     const dnsList: string[] = [];
     if (profile.dnsServer.trim().length > 0) {
@@ -341,9 +346,10 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
     this.emitState('starting', '正在创建虚拟网卡...');
     this.vpnConn.create(config).then((fd: number) => {
       this.tunFd = fd;
-      hilog.info(DOMAIN, TAG, 'TUN 创建成功 fd=%{public}d', fd);
+      hilog.info(DOMAIN, TAG, 'TUN 创建成功 fd=%{public}d version=%{public}s', fd, this.currentVersion);
 
-      const rc = n2nNative.startEdge(
+      const engine = this.currentVersion === 'v2' ? n2nV2 : n2nV26;
+      const rc = engine.startEdge(
         {
           community: profile.community,
           key: profile.key,
@@ -351,18 +357,19 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
           supernode: profile.supernode,
           supernode2: profile.supernode2,
           ipv4: ipv4Cidr,
-          ipv6: profile.ipv6,
+          ipv6: this.currentVersion === 'v26' ? profile.ipv6 : '',
           defaultGateway: profile.defaultGateway,
-          defaultGateway6: profile.defaultGateway6,
+          defaultGateway6: this.currentVersion === 'v26' ? profile.defaultGateway6 : '',
           routes: routeSpecs,
           mac: profile.mac,
-          ipFamily: profile.ipFamily,
+          ipFamily: this.currentVersion === 'v26' ? profile.ipFamily : 4,
           localPort: profile.localPort,
           traceLevel: profile.traceLevel,
           mtu: profile.mtu,
           enableMulticast: profile.enableMulticast,
           enableCompress: profile.enableCompress,
-          enableRouting: profile.enableRouting
+          enableRouting: profile.enableRouting,
+          headerEncryption: profile.headerEncryption
         },
         fd,
         {
@@ -383,11 +390,11 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
           onStateChange: (state: string, detail: string): void => {
             this.emitState(state, detail);
             if (state === 'running') {
-              this.isVpnRunning = true;
+              this.isTunnelRunning = true;
               this.publishStaticRunningNotification();
               this.startStatsLoop(true);
             } else if (state === 'stopped' || state === 'error') {
-              this.isVpnRunning = false;
+              this.isTunnelRunning = false;
               this.stopStatsLoop();
               this.cancelRunningNotification();
             }
@@ -396,17 +403,17 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
       );
 
       if (rc !== 0) {
-        this.emitState('error', `启动 n2n 核心失败，错误码: ${rc}`);
+        this.emitState('error', `启动 ${this.currentVersion} 核心失败，错误码: ${rc}`);
       }
     }).catch((err: BusinessError) => {
-      hilog.error(DOMAIN, TAG, '创建 VPN 失败: %{public}s', JSON.stringify(err));
-      this.emitState('error', `创建 VPN 失败: ${err.message}`);
+      hilog.error(DOMAIN, TAG, '创建隧道失败: %{public}s', JSON.stringify(err));
+      this.emitState('error', `创建隧道失败: ${err.message}`);
     });
   }
 
   onDestroy(): void {
     hilog.info(DOMAIN, TAG, 'N2nVpnExtAbility onDestroy');
-    this.isVpnRunning = false;
+    this.isTunnelRunning = false;
     this.stopStatsLoop();
     this.cancelRunningNotification();
     if (this.querySub) {
@@ -421,10 +428,10 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
       this.netConn.unregister(() => {});
       this.netConn = null;
     }
-    n2nNative.stopEdge();
+    this.stopNativeEdge();
     if (this.vpnConn) {
       this.vpnConn.destroy().catch((err: BusinessError) => {
-        hilog.warn(DOMAIN, TAG, '销毁 VPN 失败: %{public}s', err.message);
+        hilog.warn(DOMAIN, TAG, '销毁隧道失败: %{public}s', err.message);
       });
       this.vpnConn = null;
     }

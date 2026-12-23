@@ -6,6 +6,7 @@
   "author": "sinnerliu",
   "license": "GPL-3.0",
   "dependencies": {
-    "libn2n_ohos.so": "file:./src/main/cpp/types/libn2n_ohos"
+    "libn2n_v26.so": "file:./src/main/cpp/types/libn2n_v26",
+    "libn2n_v2.so": "file:./src/main/cpp/types/libn2n_v2"
   }
 }

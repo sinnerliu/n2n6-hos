@@ -32,6 +32,7 @@ typedef struct n2n_ohos_config {
     int enable_multicast;
     int enable_compress;
     int enable_routing;
+    int header_encryption; /* v2 报头加密 (-H) */
 } n2n_ohos_config_t;
 
 typedef struct n2n_ohos_stats {
