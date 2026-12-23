@@ -24,7 +24,9 @@ extern void n2n_ohos_report_state(const char *state, const char *detail);
 extern int tuntap_has_pending_ctrl(void);
 extern void tuntap_prewarm_gateways(const tuntap_dev *device);
 #endif
+#ifdef WIN32
 #include "edge_utils_win32.h"
+#endif
 
 /* heap allocation for compression as per lzo example doc */
 #define HEAP_ALLOC(var,size) lzo_align_t __LZO_MMODEL var [ ((size) + (sizeof(lzo_align_t) - 1)) / sizeof(lzo_align_t) ]
