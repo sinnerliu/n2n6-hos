@@ -135,6 +135,76 @@ function parseMgmtOutput(raw: string, version: string = 'v26'): ParsedMgmtInfo {
   return result;
 }
 
+@CustomDialog
+struct AboutDialog {
+  controller?: CustomDialogController;
+
+  build() {
+    Column({ space: 12 }) {
+      Text('关于 n2nbox')
+        .fontSize(18)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(OHOS_TEXT_PRIMARY)
+        .width('100%')
+        .textAlign(TextAlign.Start)
+
+      Text('版本：v1.1.0')
+        .fontSize(13)
+        .fontWeight(FontWeight.Medium)
+        .fontColor('#027A48')
+        .backgroundColor('#ECFDF3')
+        .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+        .borderRadius(8)
+        .alignSelf(ItemAlign.Start)
+
+      Text('基于 HarmonyOS 的轻量级 n2n 组网客户端，支持 v26（双栈）与 v2（v2.8.2）双内核切换、ARM64 硬件 AES 加速、自定义子网路由、实时网速与设备列表查看。')
+        .fontSize(14)
+        .lineHeight(22)
+        .fontColor(OHOS_TEXT_PRIMARY)
+        .width('100%')
+        .textAlign(TextAlign.Start)
+
+      Column({ space: 6 }) {
+        Text('内核来源：')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(OHOS_TEXT_PRIMARY)
+          .width('100%')
+          .textAlign(TextAlign.Start)
+        Text('• v26：https://github.com/sinnerliu/n2n6')
+          .fontSize(12)
+          .fontColor(OHOS_TEXT_SECONDARY)
+          .width('100%')
+          .textAlign(TextAlign.Start)
+        Text('• v2：https://github.com/lucktu/cnn2n/tree/v2.8.2_r558_7e32ff0')
+          .fontSize(12)
+          .fontColor(OHOS_TEXT_SECONDARY)
+          .width('100%')
+          .textAlign(TextAlign.Start)
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+
+      Button('知道了')
+        .width('100%')
+        .height(40)
+        .fontSize(15)
+        .fontColor('#FFFFFF')
+        .backgroundColor(OHOS_BLUE)
+        .borderRadius(20)
+        .margin({ top: 4 })
+        .onClick(() => {
+          this.controller?.close();
+        })
+    }
+    .width('100%')
+    .padding(20)
+    .backgroundColor(OHOS_CARD)
+    .borderRadius(20)
+    .alignItems(HorizontalAlign.Start)
+  }
+}
+
 @Entry
 @Component
 struct Index {
@@ -807,16 +877,14 @@ struct Index {
     }
   }
 
+  private aboutDialogController: CustomDialogController = new CustomDialogController({
+    builder: AboutDialog(),
+    autoCancel: true,
+    alignment: DialogAlignment.Center
+  });
+
   private showAboutDialog(): void {
-    AlertDialog.show({
-      title: '关于 n2nbox',
-      message: '基于 HarmonyOS 的轻量级 n2n 组网客户端，支持 v26（双栈）与 v2（v2.8.2）双内核切换、ARM64 硬件 AES 加速、自定义子网路由、实时网速与设备列表查看。\n\n内核来源：\n• v26：https://github.com/sinnerliu/n2n6\n• v2：https://github.com/lucktu/cnn2n/tree/v2.8.2_r558_7e32ff0',
-      autoCancel: true,
-      confirm: {
-        value: '知道了',
-        action: () => {}
-      }
-    });
+    this.aboutDialogController.open();
   }
 
   @Builder
@@ -975,10 +1043,19 @@ struct Index {
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .width('100%')
-              Text(`${this.getActiveProfile().version.toUpperCase()} · ${getCipherOption(this.getActiveProfile().cipher).label}`)
-                .fontSize(11)
-                .fontColor(this.getActiveProfile().version === 'v2' ? '#027A48' : OHOS_BLUE)
-                .width('100%')
+              Row() {
+                Text(`${this.getActiveProfile().version.toUpperCase()} · ${getCipherOption(this.getActiveProfile().cipher).label}`)
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor('#027A48')
+                  .backgroundColor('#ECFDF3')
+                  .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                  .borderRadius(8)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .width('100%')
+              .justifyContent(FlexAlign.Start)
             }
             .layoutWeight(1)
             .padding(14)
