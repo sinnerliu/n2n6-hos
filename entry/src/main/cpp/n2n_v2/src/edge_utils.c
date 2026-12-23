@@ -1668,6 +1668,10 @@ void edge_read_from_tap(n2n_edge_t * eee) {
   len = tuntap_read( &(eee->device), eth_pkt, N2N_PKT_BUF_SIZE );
   if((len <= 0) || (len > N2N_PKT_BUF_SIZE))
     {
+#ifdef __OHOS__
+      /* 非阻塞 EAGAIN 或被忽略的非 IPv4 包直接返回，绝不误触发重启 */
+      return;
+#else
       traceEvent(TRACE_WARNING, "read()=%d [%d/%s]",
 		 (signed int)len, errno, strerror(errno));
       traceEvent(TRACE_WARNING, "TAP I/O operation aborted, restart later.");
@@ -1675,6 +1679,7 @@ void edge_read_from_tap(n2n_edge_t * eee) {
       tuntap_close(&(eee->device));
       tuntap_open(&(eee->device), eee->tuntap_priv_conf.tuntap_dev_name, eee->tuntap_priv_conf.ip_mode, eee->tuntap_priv_conf.ip_addr,
 		  eee->tuntap_priv_conf.netmask, eee->tuntap_priv_conf.device_mac, eee->tuntap_priv_conf.mtu);
+#endif
     }
   else
     {

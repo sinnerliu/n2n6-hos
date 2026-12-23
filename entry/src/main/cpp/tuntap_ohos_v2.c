@@ -289,10 +289,17 @@ int tuntap_open(tuntap_dev *device, char *dev, const char *address_mode, char *d
     int flags = fcntl(tun_fd, F_GETFL, 0);
     if (flags >= 0) fcntl(tun_fd, F_SETFL, flags | O_NONBLOCK);
 
+    char clean_ip[64] = {0};
+    if (device_ip && device_ip[0] != '\0') {
+        strncpy(clean_ip, device_ip, sizeof(clean_ip) - 1);
+        char *slash = strchr(clean_ip, '/');
+        if (slash) *slash = '\0';
+    }
+
     memset(device, 0, sizeof(tuntap_dev));
     device->fd = tun_fd;
     device->mtu = (uint16_t)(mtu > 0 ? mtu : 1290);
-    device->ip_addr = device_ip ? inet_addr(device_ip) : 0;
+    device->ip_addr = clean_ip[0] ? inet_addr(clean_ip) : 0;
     device->device_mask = device_mask ? inet_addr(device_mask) : htonl(0xFFFFFF00U);
     strncpy(device->dev_name, dev ? dev : "ohos-tun", N2N_IFNAMSIZ - 1);
 
@@ -308,7 +315,7 @@ int tuntap_open(tuntap_dev *device, char *dev, const char *address_mode, char *d
 
     char msg[192];
     snprintf(msg, sizeof(msg), "[v2-tun2tap] 初始化: ip=%s mask=%s routes=%d",
-             device_ip ? device_ip : "-", device_mask ? device_mask : "-", g_routes4_count);
+             clean_ip[0] ? clean_ip : "-", device_mask ? device_mask : "-", g_routes4_count);
     n2n_ohos_log(2, msg);
     return tun_fd;
 }

@@ -195,9 +195,24 @@ static void *edge_thread_entry(void *arg) {
             add_arg(argv, &argc, max_args, "-a");
             add_arg(argv, &argc, max_args, "dhcp:0.0.0.0");
         } else {
-            snprintf(buf, sizeof(buf), "static:%s", g_cfg.ipv4);
+            char ip_only[64] = {0};
+            char mask_str[32] = "255.255.255.0";
+            strncpy(ip_only, g_cfg.ipv4, sizeof(ip_only) - 1);
+            char *slash = strchr(ip_only, '/');
+            if (slash) {
+                int plen = atoi(slash + 1);
+                *slash = '\0';
+                if (plen >= 0 && plen <= 32) {
+                    uint32_t m = (plen == 0) ? 0U : (0xFFFFFFFFU << (32 - plen));
+                    snprintf(mask_str, sizeof(mask_str), "%u.%u.%u.%u",
+                             (m >> 24) & 0xFF, (m >> 16) & 0xFF, (m >> 8) & 0xFF, m & 0xFF);
+                }
+            }
+            snprintf(buf, sizeof(buf), "static:%s", ip_only);
             add_arg(argv, &argc, max_args, "-a");
             add_arg(argv, &argc, max_args, buf);
+            add_arg(argv, &argc, max_args, "-s");
+            add_arg(argv, &argc, max_args, mask_str);
         }
     }
 
