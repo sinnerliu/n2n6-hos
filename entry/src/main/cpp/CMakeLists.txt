@@ -99,6 +99,7 @@ add_library(n2n_v2 SHARED
 target_compile_definitions(n2n_v2 PRIVATE
     __OHOS__
     _GNU_SOURCE
+    CMAKE_BUILD
     SKIP_MULTICAST_PEERS_DISCOVERY
     N2N_HAVE_AES
     N2N_HAVE_CC20
