@@ -1764,7 +1764,11 @@ void readFromIPSocket(n2n_edge_t * eee, int in_sock) {
    * hop as sender. */
   orig_sender=&sender;
 
+#ifndef SKIP_MULTICAST_PEERS_DISCOVERY
   via_multicast = (in_sock == eee->udp_multicast_sock);
+#else
+  via_multicast = 0;
+#endif
 
   traceEvent(TRACE_DEBUG, "### Rx N2N UDP (%d) from %s",
 	     (signed int)recvlen, sock_to_cstr(sockbuf1, &sender));
