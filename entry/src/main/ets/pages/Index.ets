@@ -261,7 +261,12 @@ struct Index {
   @State txTotalText: string = '0 B';
   @State rxTotalText: string = '0 B';
   @State uptimeText: string = '00:00:00';
-  @State speedBars: number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  @State txHistory: number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  @State rxHistory: number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  private chartSettings: RenderingContextSettings = new RenderingContextSettings(true);
+  private chartCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.chartSettings);
+  private chartWidth: number = 0;
+  private chartHeight: number = 0;
 
   // 设备列表（来自管理端口 127.0.0.1:5664）
   @State peers: PeerItem[] = [];
@@ -352,18 +357,111 @@ struct Index {
     return Math.round((this.txTotalBytes / total) * 100);
   }
 
-  private getBarHeight(val: number): number {
-    if (val <= 0) {
-      return 3;
+  private drawSmoothLine(pts: number[], maxVal: number, strokeColor: string, fillTop: string, fillBottom: string): void {
+    const ctx = this.chartCtx;
+    const w = this.chartWidth;
+    const h = this.chartHeight;
+    const padTop = 8;
+    const padBottom = 4;
+    const plotH = Math.max(10, h - padTop - padBottom);
+    const n = pts.length;
+    if (n < 2) {
+      return;
     }
-    let maxVal = 1024;
-    for (let i = 0; i < this.speedBars.length; i++) {
-      if (this.speedBars[i] > maxVal) {
-        maxVal = this.speedBars[i];
+
+    const stepX = w / (n - 1);
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const ratio = Math.max(0, Math.min(1, pts[i] / maxVal));
+      xs.push(i * stepX);
+      ys.push(padTop + plotH * (1 - ratio));
+    }
+
+    // 绘制平滑曲线路径
+    ctx.beginPath();
+    ctx.moveTo(xs[0], ys[0]);
+    for (let i = 1; i < n; i++) {
+      const prevX = xs[i - 1];
+      const prevY = ys[i - 1];
+      const currX = xs[i];
+      const currY = ys[i];
+      const midX = (prevX + currX) / 2;
+      const midY = (prevY + currY) / 2;
+      if (i === 1) {
+        ctx.lineTo(midX, midY);
+      } else {
+        ctx.quadraticCurveTo(prevX, prevY, midX, midY);
       }
     }
-    const h = Math.round((val / maxVal) * 44);
-    return Math.max(4, Math.min(44, h));
+    ctx.lineTo(xs[n - 1], ys[n - 1]);
+
+    // 先描边再填充下方渐变区域
+    ctx.strokeStyle = strokeColor;
+    ctx.lineWidth = 2;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.stroke();
+
+    ctx.lineTo(xs[n - 1], h - padBottom);
+    ctx.lineTo(xs[0], h - padBottom);
+    ctx.closePath();
+
+    const grad = ctx.createLinearGradient(0, padTop, 0, h - padBottom);
+    grad.addColorStop(0, fillTop);
+    grad.addColorStop(1, fillBottom);
+    ctx.fillStyle = grad;
+    ctx.fill();
+  }
+
+  private drawSpeedChart(): void {
+    const w = this.chartWidth;
+    const h = this.chartHeight;
+    if (w <= 0 || h <= 0) {
+      return;
+    }
+    const ctx = this.chartCtx;
+    ctx.clearRect(0, 0, w, h);
+
+    // 参考网格线
+    const padTop = 8;
+    const padBottom = 4;
+    const plotH = Math.max(10, h - padTop - padBottom);
+    ctx.strokeStyle = '#EEF0F4';
+    ctx.lineWidth = 1;
+    for (let i = 0; i < 3; i++) {
+      const y = padTop + (plotH * i) / 2;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+      ctx.stroke();
+    }
+
+    // 计算自适应纵轴最大值
+    let maxVal = 1024;
+    for (let i = 0; i < this.txHistory.length; i++) {
+      if (this.txHistory[i] > maxVal) {
+        maxVal = this.txHistory[i];
+      }
+    }
+    for (let i = 0; i < this.rxHistory.length; i++) {
+      if (this.rxHistory[i] > maxVal) {
+        maxVal = this.rxHistory[i];
+      }
+    }
+    maxVal = maxVal * 1.15;
+
+    // 先画下载（蓝色），再画上传（青色）
+    this.drawSmoothLine(this.rxHistory, maxVal, OHOS_BLUE, 'rgba(10, 89, 247, 0.16)', 'rgba(10, 89, 247, 0.0)');
+    this.drawSmoothLine(this.txHistory, maxVal, OHOS_CYAN, 'rgba(6, 174, 212, 0.14)', 'rgba(6, 174, 212, 0.0)');
+
+    // 底部基线
+    ctx.strokeStyle = '#E4E7EC';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, h - padBottom);
+    ctx.lineTo(w, h - padBottom);
+    ctx.stroke();
   }
 
   private async initProfiles(): Promise<void> {
@@ -429,6 +527,9 @@ struct Index {
           this.txSpeedText = '0 B/s';
           this.rxSpeedText = '0 B/s';
           this.uptimeText = '00:00:00';
+          this.txHistory = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+          this.rxHistory = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+          this.drawSpeedChart();
           this.peers = [];
           this.p2pCount = 0;
           this.pspCount = 0;
@@ -457,9 +558,13 @@ struct Index {
         this.rxTotalText = this.formatBytes(rxTotal);
         this.uptimeText = this.formatUptime(uptimeSec);
 
-        const nextBars = this.speedBars.slice(1);
-        nextBars.push(txSpeed + rxSpeed);
-        this.speedBars = nextBars;
+        const nextTx = this.txHistory.slice(1);
+        nextTx.push(txSpeed);
+        this.txHistory = nextTx;
+        const nextRx = this.rxHistory.slice(1);
+        nextRx.push(rxSpeed);
+        this.rxHistory = nextRx;
+        this.drawSpeedChart();
       });
     });
 
@@ -911,7 +1016,7 @@ struct Index {
       // 中部可滚动仪表盘卡片区
       Scroll() {
         Column({ space: 12 }) {
-          // 卡片 1：网络速度 + 实时趋势柱
+          // 卡片 1：网络速度 + 实时双曲线图
           Column({ space: 10 }) {
             Row() {
               Text('网络速度')
@@ -919,37 +1024,44 @@ struct Index {
                 .fontWeight(FontWeight.Medium)
                 .fontColor(OHOS_TEXT_PRIMARY)
               Blank()
-              Text(`↑ ${this.txSpeedText}   ↓ ${this.rxSpeedText}`)
-                .fontSize(13)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(OHOS_BLUE)
             }
             .width('100%')
 
-            // 简洁实时柱状趋势条
-            Row({ space: 4 }) {
-              ForEach(this.speedBars, (val: number, idx: number) => {
-                Row()
-                  .layoutWeight(1)
-                  .height(this.getBarHeight(val))
-                  .borderRadius(3)
-                  .backgroundColor(val > 0 ? OHOS_GREEN : '#E4E7EC')
-              }, (_v: number, idx: number) => `bar_${idx}`)
-            }
-            .width('100%')
-            .height(48)
-            .alignItems(VerticalAlign.Bottom)
-            .padding({ left: 2, right: 2, bottom: 2 })
-            .border({ width: { bottom: 1.5 }, color: '#12B76A' })
+            // 实时平滑双曲线图（蓝色下载 / 青色上传）
+            Canvas(this.chartCtx)
+              .width('100%')
+              .height(68)
+              .onAreaChange((_oldArea: Area, newArea: Area) => {
+                this.chartWidth = Number(newArea.width);
+                this.chartHeight = Number(newArea.height);
+                this.drawSpeedChart();
+              })
+              .onReady(() => {
+                this.drawSpeedChart();
+              })
 
             Row() {
-              Text(`↑ 上传：${this.txSpeedText}`)
-                .fontSize(12)
-                .fontColor(OHOS_TEXT_SECONDARY)
+              Row({ space: 6 }) {
+                Row()
+                  .width(8)
+                  .height(8)
+                  .borderRadius(4)
+                  .backgroundColor(OHOS_CYAN)
+                Text(`↑ 上传：${this.txSpeedText}`)
+                  .fontSize(12)
+                  .fontColor(OHOS_TEXT_SECONDARY)
+              }
               Blank()
-              Text(`↓ 下载：${this.rxSpeedText}`)
-                .fontSize(12)
-                .fontColor(OHOS_TEXT_SECONDARY)
+              Row({ space: 6 }) {
+                Row()
+                  .width(8)
+                  .height(8)
+                  .borderRadius(4)
+                  .backgroundColor(OHOS_BLUE)
+                Text(`↓ 下载：${this.rxSpeedText}`)
+                  .fontSize(12)
+                  .fontColor(OHOS_TEXT_SECONDARY)
+              }
             }
             .width('100%')
           }
@@ -1884,6 +1996,11 @@ struct Index {
       if (index !== 3 && this.isEditing) {
         this.isEditing = false;
         this.editTip = '';
+      }
+      if (index === 0) {
+        setTimeout(() => {
+          this.drawSpeedChart();
+        }, 50);
       }
       if (index === 1) {
         this.refreshPeers();
