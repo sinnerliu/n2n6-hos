@@ -5356,6 +5356,10 @@ process_n2n_packet:
                     }
 
                     if (!addr_changed) {
+                        if (known->sock.family == 0 && pi.sockets[0].family == AF_INET) {
+                            known->sock = pi.sockets[0];
+                            known->sockets[0] = pi.sockets[0];
+                        }
                         if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
                             pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
                             known->sockets[1] = pi.sockets[1];
