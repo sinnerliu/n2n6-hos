@@ -872,9 +872,13 @@ struct Index {
     const ipv4Cidr = formatIpv4Cidr(profile);
     if (ipv4Cidr.length > 0) {
       if (ipv4Cidr === 'dhcp') {
-        lines.push('-a=dhcp:0.0.0.0');
-      } else {
+        if (profile.version === 'v2') {
+          lines.push('-a=dhcp:0.0.0.0');
+        }
+      } else if (profile.version === 'v2') {
         lines.push(`-a=static:${ipv4Cidr}`);
+      } else {
+        lines.push(`-a=${ipv4Cidr}`);
       }
     }
     if (profile.ipv6.trim().length > 0) {

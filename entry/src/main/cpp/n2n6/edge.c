@@ -6860,6 +6860,13 @@ int main(int argc, char* argv[])
     int     ip_prefixlen = 24;
     ipstr_t ip6_addr = "";
     int     ip6_prefixlen = 64;
+#ifdef __OHOS__
+    /* 鸿蒙同进程断开重连时重置静态状态与 getopt 游标 */
+    default_ip_assignment = 0;
+    initial_connection_complete = 0;
+    g_edge_running = 1;
+    optind = 1;
+#endif
     int     mtu = DEFAULT_MTU;
     int     got_s = 0;
     struct tuntap_config tuntap_config;

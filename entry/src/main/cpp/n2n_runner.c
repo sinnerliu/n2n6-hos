@@ -254,12 +254,11 @@ static void *edge_thread_entry(void *arg) {
 
     if (g_cfg.ipv4[0] != '\0') {
         if (strcmp(g_cfg.ipv4, "dhcp") == 0) {
-            add_arg(argv, &argc, max_args, "-a");
-            add_arg(argv, &argc, max_args, "dhcp:0.0.0.0");
+            /* v2.3_7.8 不传 -a 即由 supernode 自动分配 IP */
         } else {
-            snprintf(buf, sizeof(buf), "static:%s", g_cfg.ipv4);
+            /* v2.3_7.8 的 -a 看到 ':' 会按 IPv6 解析，静态 IPv4 不能加 static: 前缀 */
             add_arg(argv, &argc, max_args, "-a");
-            add_arg(argv, &argc, max_args, buf);
+            add_arg(argv, &argc, max_args, g_cfg.ipv4);
         }
     }
 
