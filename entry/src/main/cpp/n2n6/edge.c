@@ -7372,7 +7372,9 @@ if (argc > 1 && argv[1][0] != '-' && access(argv[1], R_OK) == 0) {
 
     /* Prevent multiple local processes with the same IP.
      * On Windows: use a named mutex (auto-released on process exit).
-     * On Linux: TAP is destroyed on exit, use interface scan. */
+     * On Linux: TAP is destroyed on exit, use interface scan.
+     * 鸿蒙端 vpn-tun 已由 VpnExtensionAbility 预先创建并绑定该 IP，此处跳过冲突检测。 */
+#ifndef __OHOS__
     if (strlen(ip_addr) > 0 && default_ip_assignment == 0) {
 #ifdef _WIN32
         char mutex_name[64];
@@ -7405,6 +7407,7 @@ if (argc > 1 && argv[1][0] != '-' && access(argv[1], R_OK) == 0) {
         }
 #endif
     }
+#endif
 
     if (ip6_addr[0] != '\0') {
         if (inet_pton(AF_INET6, ip6_addr, &tuntap_config.ip6_addr) != 1)
