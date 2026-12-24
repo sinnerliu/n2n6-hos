@@ -4346,7 +4346,9 @@ static void readFromMgmtSocket(n2n_edge_t *eee, int *keep_running) {
         {
             n2n_sock_str_t sbuf, sbuf6;
             char wan[64];
-            snprintf(wan, sizeof(wan), "%s", sock_to_cstr(sbuf, &peer->sock));
+            const n2n_sock_t *disp_v4 = (peer->sock.family == AF_INET) ? &peer->sock
+                                      : (peer->display_sock4.family == AF_INET ? &peer->display_sock4 : &peer->sock);
+            snprintf(wan, sizeof(wan), "%s", sock_to_cstr(sbuf, disp_v4));
             if (peer->sock6.family != 0) {
                 const char *v6 = sock_to_cstr(sbuf6, &peer->sock6);
                 size_t cur = strlen(wan);
@@ -4417,7 +4419,9 @@ static void readFromMgmtSocket(n2n_edge_t *eee, int *keep_running) {
         {
             n2n_sock_str_t sbuf, sbuf6;
             char wan[64];
-            snprintf(wan, sizeof(wan), "%s", sock_to_cstr(sbuf, &peer->sock));
+            const n2n_sock_t *disp_v4 = (peer->sock.family == AF_INET) ? &peer->sock
+                                      : (peer->display_sock4.family == AF_INET ? &peer->display_sock4 : &peer->sock);
+            snprintf(wan, sizeof(wan), "%s", sock_to_cstr(sbuf, disp_v4));
             if (peer->sock6.family != 0) {
                 const char *v6 = sock_to_cstr(sbuf6, &peer->sock6);
                 size_t cur = strlen(wan);
@@ -5356,6 +5360,9 @@ process_n2n_packet:
                     }
 
                     if (!addr_changed) {
+                        if (pi.sockets[0].family == AF_INET) {
+                            known->display_sock4 = pi.sockets[0];
+                        }
                         if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
                             pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
                             known->sockets[1] = pi.sockets[1];
@@ -5411,6 +5418,7 @@ process_n2n_packet:
                     if (pi.sockets[0].family == AF_INET) {
                         pending->sock = pi.sockets[0];
                         pending->sockets[0] = pi.sockets[0];
+                        pending->display_sock4 = pi.sockets[0];
                     }
                     if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
                         pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
