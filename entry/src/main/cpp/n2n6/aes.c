@@ -1035,7 +1035,9 @@ int n2n_aes_init (const unsigned char *key, size_t key_size, n2n_aes_context_t *
         case AES256_KEY_BYTES:    // 256 bit key size
             break;
         default:
+#ifndef N2N_V2_BUILD
             traceEvent(TRACE_ERROR, "aes_init invalid key size %u\n", key_size);
+#endif
             return -1;
     }
 
