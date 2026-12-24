@@ -61,6 +61,7 @@ static int g_has_default_gw4 = 0;
 static uint8_t g_default_gw6[16];
 static int g_has_default_gw6 = 0;
 static int g_gw_prewarmed = 0;
+static int g_route_logged = 0;
 
 #define MAX_CUSTOM_ROUTES 32
 struct custom_route4 {
@@ -481,6 +482,7 @@ int tuntap_open(tuntap_dev *device, struct tuntap_config *config) {
     g_last_arp_valid = 0;
     g_ctrl_head = g_ctrl_tail = 0;
     g_gw_prewarmed = 0;
+    g_route_logged = 0;
 
     const n2n_ohos_config_t *ocfg = n2n_ohos_get_config();
     g_has_default_gw4 = 0;
@@ -590,20 +592,16 @@ ssize_t tuntap_read(struct tuntap_dev *tuntap, unsigned char *buf, size_t len) {
             arp_probe_once_per_sec(tuntap, next_hop);
             memcpy(dst_mac, BROADCAST_MAC, 6);
         }
-        if (via_route) {
-            static time_t last_route_log = 0;
-            time_t now = time(NULL);
-            if (now - last_route_log >= 5) {
-                last_route_log = now;
-                char dstbuf[INET_ADDRSTRLEN] = {0};
-                char nhbuf[INET_ADDRSTRLEN] = {0};
-                char msg[192];
-                inet_ntop(AF_INET, &dst_ip, dstbuf, sizeof(dstbuf));
-                inet_ntop(AF_INET, &next_hop, nhbuf, sizeof(nhbuf));
-                snprintf(msg, sizeof(msg), "[tun2tap] 路由发包 dst=%s -> next_hop=%s (arp=%s)",
-                         dstbuf, nhbuf, arp_hit ? "HIT" : "MISS");
-                n2n_ohos_log(2, msg);
-            }
+        if (via_route && !g_route_logged) {
+            g_route_logged = 1;
+            char dstbuf[INET_ADDRSTRLEN] = {0};
+            char nhbuf[INET_ADDRSTRLEN] = {0};
+            char msg[192];
+            inet_ntop(AF_INET, &dst_ip, dstbuf, sizeof(dstbuf));
+            inet_ntop(AF_INET, &next_hop, nhbuf, sizeof(nhbuf));
+            snprintf(msg, sizeof(msg), "[tun2tap] 路由发包 dst=%s -> next_hop=%s (arp=%s)",
+                     dstbuf, nhbuf, arp_hit ? "HIT" : "MISS");
+            n2n_ohos_log(2, msg);
         }
 
         memcpy(buf, dst_mac, 6);

@@ -56,11 +56,38 @@ interface PeerItem {
   mode: string; // 'P2P' | 'PsP' | 'Relay'
 }
 
+interface SupernodeItem {
+  id: string;
+  active: boolean;
+  mac: string;
+  host: string;
+  version: string;
+  tokenStatus: string;
+  hasBrother: boolean;
+}
+
 interface ParsedMgmtInfo {
   peers: PeerItem[];
   p2pCount: number;
   pspCount: number;
   supernodeInfo: string;
+  supernodes: SupernodeItem[];
+}
+
+function cleanWanIp(rawWan: string): string {
+  if (!rawWan) {
+    return '-';
+  }
+  const segs = rawWan.split('/');
+  const valid: string[] = [];
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i].trim();
+    if (!s || s.startsWith('unknown_af(') || s.startsWith('unkown_af(')) {
+      continue;
+    }
+    valid.push(s);
+  }
+  return valid.length > 0 ? valid.join(' / ') : rawWan;
 }
 
 function parseMgmtOutput(raw: string, version: string = 'v26'): ParsedMgmtInfo {
@@ -68,7 +95,8 @@ function parseMgmtOutput(raw: string, version: string = 'v26'): ParsedMgmtInfo {
     peers: [],
     p2pCount: 0,
     pspCount: 0,
-    supernodeInfo: ''
+    supernodeInfo: '',
+    supernodes: []
   };
   if (!raw || raw.trim().length === 0) {
     return result;
@@ -105,14 +133,39 @@ function parseMgmtOutput(raw: string, version: string = 'v26'): ParsedMgmtInfo {
 
     if (section === 'SN') {
       if (line.includes('|')) {
-        result.supernodeInfo = line.replace(/^l\*\s*\|\s*/, '').trim();
+        const cleaned = line.replace(/^l\*\s*\|\s*/, '').trim();
+        result.supernodeInfo = cleaned;
+        result.supernodes.push({
+          id: `sn_${result.supernodes.length}`,
+          active: line.includes('*'),
+          mac: '-',
+          host: cleaned,
+          version: '-',
+          tokenStatus: '-',
+          hasBrother: false
+        });
       } else {
         // v2.3_7.8 新格式: " *  <mac>  <sn_host>  <ver>  <Pass|NoTok>  <-b>"
         const snParts = line.split(/\s+/);
-        if (snParts.length >= 3 && (snParts[0] === '*' || result.supernodeInfo.length === 0)) {
+        if (snParts.length >= 3) {
+          const isActive = snParts[0] === '*';
+          const snMac = snParts[1];
           const snHost = snParts[2];
           const snVer = snParts.length >= 4 && snParts[3] !== '-' ? snParts[3] : '';
-          result.supernodeInfo = snVer.length > 0 ? `${snHost} (${snVer})` : snHost;
+          const tokStatus = snParts.length >= 5 && snParts[4] !== '-' ? snParts[4] : '';
+          const hasBrother = snParts.length >= 6 && snParts[5] === '-b';
+          result.supernodes.push({
+            id: `sn_${result.supernodes.length}_${snHost}`,
+            active: isActive,
+            mac: snMac,
+            host: snHost,
+            version: snVer,
+            tokenStatus: tokStatus,
+            hasBrother: hasBrother
+          });
+          if (isActive || result.supernodeInfo.length === 0) {
+            result.supernodeInfo = snVer.length > 0 ? `${snHost} (${snVer})` : snHost;
+          }
         }
       }
       continue;
@@ -123,7 +176,7 @@ function parseMgmtOutput(raw: string, version: string = 'v26'): ParsedMgmtInfo {
       if (parts.length >= 4) {
         const mac = parts[1];
         const virtIp = parts[2];
-        const wanIp = parts[3];
+        const wanIp = cleanWanIp(parts[3]);
         let verStr = '-';
         let osName = '-';
         let natStr = '';
@@ -298,6 +351,7 @@ struct Index {
   @State p2pCount: number = 0;
   @State pspCount: number = 0;
   @State supernodeRuntimeInfo: string = '';
+  @State supernodes: SupernodeItem[] = [];
 
   private stateSubscriber: commonEventManager.CommonEventSubscriber | null = null;
   private logSubscriber: commonEventManager.CommonEventSubscriber | null = null;
@@ -568,6 +622,7 @@ struct Index {
           this.p2pCount = 0;
           this.pspCount = 0;
           this.supernodeRuntimeInfo = '';
+          this.supernodes = [];
         }
         this.statusDetail = detail ?? '';
       });
@@ -615,6 +670,7 @@ struct Index {
         this.p2pCount = parsed.p2pCount;
         this.pspCount = parsed.pspCount;
         this.supernodeRuntimeInfo = parsed.supernodeInfo;
+        this.supernodes = parsed.supernodes;
       });
     });
 
@@ -1018,6 +1074,7 @@ struct Index {
         this.statusDetail = `${cipherOpt.label} 必须填写密钥`;
         return;
       }
+      this.logs = [];
       this.statusText = '连接中...';
       this.statusDetail = `正在启动 ${active.name}（${cipherOpt.label}）`;
       vpnExtension.startVpnExtensionAbility(want).catch((err: BusinessError) => {
@@ -1034,6 +1091,7 @@ struct Index {
         this.p2pCount = 0;
         this.pspCount = 0;
         this.supernodeRuntimeInfo = '';
+        this.supernodes = [];
       }).catch((err: BusinessError) => {
         this.statusDetail = err.message;
       });
@@ -1379,7 +1437,7 @@ struct Index {
         .layoutWeight(1)
         .width('100%')
         .justifyContent(FlexAlign.Center)
-      } else if (this.peers.length === 0) {
+      } else if (this.peers.length === 0 && this.supernodes.length === 0) {
         Column({ space: 10 }) {
           Text('暂未发现其他在线设备')
             .fontSize(16)
@@ -1395,7 +1453,64 @@ struct Index {
       } else {
         Scroll() {
           Column({ space: 10 }) {
-            if (this.supernodeRuntimeInfo.length > 0) {
+            if (this.supernodes.length > 0) {
+              Column({ space: 8 }) {
+                Text('中心节点 / 兄弟节点')
+                  .fontSize(12)
+                  .fontColor(OHOS_TEXT_SECONDARY)
+                ForEach(this.supernodes, (sn: SupernodeItem) => {
+                  Column({ space: 3 }) {
+                    Row({ space: 6 }) {
+                      Text(sn.host)
+                        .fontSize(12)
+                        .fontFamily('monospace')
+                        .fontColor(sn.active ? OHOS_BLUE : OHOS_TEXT_PRIMARY)
+                        .layoutWeight(1)
+                      if (sn.active) {
+                        Text('活跃')
+                          .fontSize(10)
+                          .fontColor('#027A48')
+                          .backgroundColor('#ECFDF3')
+                          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                          .borderRadius(8)
+                      } else {
+                        Text('兄弟/备用')
+                          .fontSize(10)
+                          .fontColor('#175CD3')
+                          .backgroundColor('#EFF8FF')
+                          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                          .borderRadius(8)
+                      }
+                      if (sn.hasBrother) {
+                        Text('-b')
+                          .fontSize(10)
+                          .fontColor('#B54708')
+                          .backgroundColor('#FEF3C7')
+                          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                          .borderRadius(8)
+                      }
+                    }
+                    .width('100%')
+                    if (sn.mac !== '-' || sn.version.length > 0 || sn.tokenStatus.length > 0) {
+                      Text([
+                        sn.mac !== '-' ? `MAC: ${sn.mac}` : '',
+                        sn.version.length > 0 ? `版本: ${sn.version}` : '',
+                        sn.tokenStatus.length > 0 ? sn.tokenStatus : ''
+                      ].filter((v: string) => v.length > 0).join('  ·  '))
+                        .fontSize(11)
+                        .fontColor(OHOS_TEXT_SECONDARY)
+                        .width('100%')
+                    }
+                  }
+                  .width('100%')
+                }, (sn: SupernodeItem) => sn.id)
+              }
+              .width('100%')
+              .padding(12)
+              .backgroundColor(OHOS_BLUE_SOFT)
+              .borderRadius(14)
+              .alignItems(HorizontalAlign.Start)
+            } else if (this.supernodeRuntimeInfo.length > 0) {
               Column({ space: 4 }) {
                 Text('当前中心节点')
                   .fontSize(12)
