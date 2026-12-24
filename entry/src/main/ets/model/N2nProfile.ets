@@ -24,6 +24,10 @@ export interface N2nProfile {
   enableCompress: boolean;   // v2: -z1 LZO 压缩
   enableRouting: boolean;
   headerEncryption: boolean; // v2: -H 报头加密
+  token: string;             // v26: -T 认证令牌 (ASCII, 最长 32)
+  enableWebSocket: boolean;  // v26: -w WebSocket 中继模式
+  enableGamingMode: boolean; // v26: -G 游戏模式主动探测
+  relayStance: number;       // v26: -Z 中继姿态 (0:拒绝, 1:默认, 2:愿意, 3:强制)
 }
 
 export interface CipherOption {
@@ -37,6 +41,18 @@ export interface TraceLevelOption {
   value: number;
   label: string;
 }
+
+export interface RelayStanceOption {
+  value: number;
+  label: string;
+}
+
+export const RELAY_STANCE_OPTIONS: RelayStanceOption[] = [
+  { value: 1, label: '1 - 默认 (Default)' },
+  { value: 0, label: '0 - 拒绝 (Refuse)' },
+  { value: 2, label: '2 - 愿意 (Willing)' },
+  { value: 3, label: '3 - 强制 (Force)' }
+];
 
 export const CIPHER_OPTIONS: CipherOption[] = [
   { value: 'cc20', label: 'ChaCha20', flag: '-A4', requireKey: true },
@@ -114,7 +130,11 @@ export const DEFAULT_PROFILE: N2nProfile = {
   enableMulticast: false,
   enableCompress: false,
   enableRouting: true,
-  headerEncryption: false
+  headerEncryption: false,
+  token: '',
+  enableWebSocket: false,
+  enableGamingMode: false,
+  relayStance: 1
 };
 
 export function createEmptyProfile(seq: number): N2nProfile {
@@ -143,7 +163,11 @@ export function createEmptyProfile(seq: number): N2nProfile {
     enableMulticast: false,
     enableCompress: false,
     enableRouting: true,
-    headerEncryption: false
+    headerEncryption: false,
+    token: '',
+    enableWebSocket: false,
+    enableGamingMode: false,
+    relayStance: 1
   };
 }
 
@@ -184,7 +208,11 @@ export function normalizeProfile(raw: Partial<N2nProfile>): N2nProfile {
     enableMulticast: raw.enableMulticast ?? false,
     enableCompress: raw.enableCompress ?? false,
     enableRouting: raw.enableRouting ?? true,
-    headerEncryption: raw.headerEncryption ?? false
+    headerEncryption: raw.headerEncryption ?? false,
+    token: (raw.token ?? '').trim(),
+    enableWebSocket: raw.enableWebSocket ?? false,
+    enableGamingMode: raw.enableGamingMode ?? false,
+    relayStance: (raw.relayStance !== undefined && raw.relayStance >= 0 && raw.relayStance <= 3) ? raw.relayStance : 1
   };
 }
 
@@ -417,6 +445,19 @@ export function parseEdgeConfToProfile(confText: string, seq: number): N2nProfil
       p.enableCompress = true;
     } else if (tok === '-E') {
       p.enableMulticast = true;
+    } else if (tok === '-w') {
+      p.enableWebSocket = true;
+    } else if (tok === '-G') {
+      p.enableGamingMode = true;
+    } else if (tok.startsWith('-T=')) {
+      p.token = tok.substring(3).trim();
+    } else if (tok === '-T' && i + 1 < tokens.length) {
+      p.token = tokens[++i].trim();
+    } else if (tok.startsWith('-Z=') || (tok === '-Z' && i + 1 < tokens.length)) {
+      const zval = Number.parseInt(tok.startsWith('-Z=') ? tok.substring(3) : tokens[++i], 10);
+      if (!Number.isNaN(zval) && zval >= 0 && zval <= 3) {
+        p.relayStance = zval;
+      }
     } else if (tok === '-4') {
       p.ipFamily = 4;
     } else if (tok === '-6') {
@@ -442,7 +483,9 @@ export function parseEdgeConfToProfile(confText: string, seq: number): N2nProfil
     } else if (tok.startsWith('-a=') || (tok === '-a' && i + 1 < tokens.length)) {
       const val = tok.startsWith('-a=') ? tok.substring(3) : tokens[++i];
       const cleaned = val.replace(/^static:/i, '').replace(/^dhcp:/i, 'dhcp');
-      if (cleaned.includes('/')) {
+      if (cleaned.includes(':')) {
+        p.ipv6 = cleaned.trim();
+      } else if (cleaned.includes('/')) {
         const seg = cleaned.split('/');
         p.ipv4 = seg[0].trim();
         const plen = Number.parseInt(seg[1].trim(), 10);

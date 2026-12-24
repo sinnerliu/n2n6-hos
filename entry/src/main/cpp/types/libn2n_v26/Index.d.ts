@@ -18,6 +18,10 @@ export interface EdgeConfig {
   enableCompress?: boolean;
   enableRouting?: boolean;
   headerEncryption?: boolean;
+  token?: string;
+  enableWebSocket?: boolean;
+  enableGamingMode?: boolean;
+  relayStance?: number;
 }
 
 export interface EdgeCallbacks {

@@ -6,8 +6,10 @@ set(NATIVERENDER_ROOT_PATH ${CMAKE_CURRENT_SOURCE_DIR})
 # ==================== libn2n_v26.so (n2n6) ====================
 set(N2N6_SOURCES
     n2n6/aes.c
+    n2n6/bypass.c
     n2n6/cc20.c
     n2n6/edge.c
+    n2n6/ikcp.c
     n2n6/minilzo.c
     n2n6/n2n.c
     n2n6/n2n_keyfile.c
@@ -20,8 +22,10 @@ set(N2N6_SOURCES
     n2n6/transform_speck.c
     n2n6/transform_tf.c
     n2n6/twofish.c
+    n2n6/upnp.c
     n2n6/version.c
     n2n6/wire.c
+    n2n6/ws.c
 )
 
 add_library(n2n_v26 SHARED
@@ -34,11 +38,10 @@ add_library(n2n_v26 SHARED
 target_compile_definitions(n2n_v26 PRIVATE
     __OHOS__
     _GNU_SOURCE
-    N2N_NO_SOCKS5
-    N2N_NO_UPNP
     N2N_HAVE_AES
     N2N_HAVE_CC20
-    N2N_VERSION=\"2.3_7.1.9\"
+    N2N_VERSION=\"2.3_7.8\"
+    N2N_VERSION_FULL=\"2.3_7.8\"
     N2N_OSNAME=\"HarmonyOS\"
 )
 

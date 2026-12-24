@@ -8,7 +8,7 @@
 #include "speck.h"
 #include <string.h>
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
 #include <endian.h>
 #endif
 
@@ -21,6 +21,9 @@
 #endif
 
 #if defined (__AVX2__)	// AVX support ----------------------------------------------------
+/* Note: MSVC defines _M_AMD64 / _M_X64 instead of __AVX2__.
+ * AVX2 detection on MSVC needs __AVX2__ from the compiler (not _M_AMD64),
+ * so this AVX2 path is only used by GCC/Clang with -mavx2. */
 
 
 #define LCS(x,r) (((x)<<r)|((x)>>(64-r)))
@@ -221,6 +224,8 @@ int speck_expand_key (const unsigned char *k, speck_context_t *ctx) {
 }
 
 
+/* MSVC doesn't define __SSE4_2__, but x64 (checked via _M_AMD64 / _M_X64)
+ * always has SSSE3+ which is all the SSE path needs. */
 #elif defined (__SSE4_2__) || defined(_M_AMD64) || defined(_M_X64) // SSE support -------------------------------------------------
 
 
@@ -605,7 +610,22 @@ int speck_ctr (unsigned char *out, const unsigned char *in, unsigned long long i
     return 0;
   }
 
-  /* Load nonce via memcpy to avoid unaligned u64* access on MIPS */
+  #if defined(__x86_64__) || defined(__i386__) || defined(_M_AMD64) || defined(_M_IX86)
+  /* x86: hardware unaligned access is safe, use direct pointer casts */
+  nonce[0] = htole64(((u64*)n)[0]);
+  nonce[1] = htole64(((u64*)n)[1]);
+
+  t = 0;
+  while (inlen >= 16) {
+    x = nonce[1]; y = nonce[0]; nonce[0]++;
+    speck_encrypt (&x, &y, ctx);
+    ((u64*)out)[1+t] = htole64(x ^ ((u64*)in)[1+t]);
+    ((u64*)out)[0+t] = htole64(y ^ ((u64*)in)[0+t]);
+    t += 2;
+    inlen -= 16;
+  }
+#else
+  /* Load nonce via memcpy to avoid unaligned u64* access on MIPS/ARM */
   memcpy(&nonce[0], n,     8);
   memcpy(&nonce[1], n + 8, 8);
   nonce[0] = htole64(nonce[0]);
@@ -627,6 +647,7 @@ int speck_ctr (unsigned char *out, const unsigned char *in, unsigned long long i
     t += 2;
     inlen -= 16;
   }
+#endif
   if (inlen > 0) {
     x = nonce[1]; y = nonce[0];
     speck_encrypt (&x, &y, ctx);

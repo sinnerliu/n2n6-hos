@@ -249,6 +249,10 @@ static napi_value StartEdge(napi_env env, napi_callback_info info) {
     cfg.enable_compress = GetBoolProp(env, args[0], "enableCompress", false) ? 1 : 0;
     cfg.enable_routing = GetBoolProp(env, args[0], "enableRouting", false) ? 1 : 0;
     cfg.header_encryption = GetBoolProp(env, args[0], "headerEncryption", false) ? 1 : 0;
+    CopyStr(cfg.token, sizeof(cfg.token), GetStringProp(env, args[0], "token"));
+    cfg.enable_ws = GetBoolProp(env, args[0], "enableWebSocket", false) ? 1 : 0;
+    cfg.enable_gaming = GetBoolProp(env, args[0], "enableGamingMode", false) ? 1 : 0;
+    cfg.relay_stance = GetIntProp(env, args[0], "relayStance", 1);
 
     ReleaseTsfns();
     if (argc >= 3) {

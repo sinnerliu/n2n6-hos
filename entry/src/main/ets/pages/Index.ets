@@ -7,6 +7,7 @@ import {
   N2nProfile,
   CIPHER_OPTIONS,
   TRACE_LEVEL_OPTIONS,
+  RELAY_STANCE_OPTIONS,
   DEFAULT_PROFILE,
   cloneProfile,
   createEmptyProfile,
@@ -40,6 +41,9 @@ const CIPHER_SELECT_OPTIONS: SelectOption[] = CIPHER_OPTIONS.map((opt): SelectOp
 const TRACE_SELECT_OPTIONS: SelectOption[] = TRACE_LEVEL_OPTIONS.map((opt): SelectOption => {
   return { value: opt.label };
 });
+const RELAY_STANCE_SELECT_OPTIONS: SelectOption[] = RELAY_STANCE_OPTIONS.map((opt): SelectOption => {
+  return { value: opt.label };
+});
 
 interface PeerItem {
   id: string;
@@ -48,7 +52,8 @@ interface PeerItem {
   wanIp: string;
   version: string;
   osName: string;
-  mode: string; // 'P2P' | 'PsP'
+  nat: string;
+  mode: string; // 'P2P' | 'PsP' | 'Relay'
 }
 
 interface ParsedMgmtInfo {
@@ -84,23 +89,36 @@ function parseMgmtOutput(raw: string, version: string = 'v26'): ParsedMgmtInfo {
       section = 'P2P';
       continue;
     }
+    if (line.startsWith('Relay:')) {
+      section = 'Relay';
+      continue;
+    }
     if (line.startsWith('Supernodes')) {
       section = 'SN';
       continue;
     }
     if (line.startsWith('community:') || line.startsWith('id ') || line.startsWith('---') ||
-        line.startsWith('uptime ') || line.startsWith('transop ') || line.startsWith('Type "help"')) {
+        line.startsWith('uptime ') || line.startsWith('transop ') || line.startsWith('Tx/rx:') ||
+        line.includes('pend/known_peers') || line.startsWith('Type "help"')) {
       continue;
     }
 
     if (section === 'SN') {
       if (line.includes('|')) {
         result.supernodeInfo = line.replace(/^l\*\s*\|\s*/, '').trim();
+      } else {
+        // v2.3_7.8 新格式: " *  <mac>  <sn_host>  <ver>  <Pass|NoTok>  <-b>"
+        const snParts = line.split(/\s+/);
+        if (snParts.length >= 3 && (snParts[0] === '*' || result.supernodeInfo.length === 0)) {
+          const snHost = snParts[2];
+          const snVer = snParts.length >= 4 && snParts[3] !== '-' ? snParts[3] : '';
+          result.supernodeInfo = snVer.length > 0 ? `${snHost} (${snVer})` : snHost;
+        }
       }
       continue;
     }
 
-    if (section === 'P2P' || section === 'PsP') {
+    if (section === 'P2P' || section === 'PsP' || section === 'Relay') {
       const parts = line.split(/\s+/);
       if (parts.length >= 4) {
         const mac = parts[1];
@@ -108,12 +126,14 @@ function parseMgmtOutput(raw: string, version: string = 'v26'): ParsedMgmtInfo {
         const wanIp = parts[3];
         let verStr = '-';
         let osName = '-';
+        let natStr = '';
         if (version === 'v2') {
           verStr = 'v2.8.2';
           osName = parts.length >= 5 ? `lseen ${parts[4]}s` : '-';
         } else {
           verStr = parts.length >= 5 ? parts[4] : '-';
-          osName = parts.length >= 6 ? parts.slice(5).join(' ') : '-';
+          osName = parts.length >= 6 ? parts[5] : '-';
+          natStr = parts.length >= 7 ? parts.slice(6).join(' ') : '';
         }
         result.peers.push({
           id: `${section}_${mac}_${virtIp}`,
@@ -122,6 +142,7 @@ function parseMgmtOutput(raw: string, version: string = 'v26'): ParsedMgmtInfo {
           wanIp: wanIp,
           version: verStr,
           osName: osName,
+          nat: natStr,
           mode: section
         });
         if (section === 'P2P') {
@@ -243,6 +264,10 @@ struct Index {
   @State editHeaderEncryption: boolean = false;
   @State editEnableCompress: boolean = false;
   @State editTraceLevelIndex: number = 2;
+  @State editToken: string = '';
+  @State editEnableWebSocket: boolean = false;
+  @State editEnableGamingMode: boolean = false;
+  @State editRelayStanceIndex: number = 0;
   @State editTip: string = '';
 
   // 运行状态与日志
@@ -503,6 +528,15 @@ struct Index {
     return 2;
   }
 
+  private getRelayStanceIndex(stance: number): number {
+    for (let i = 0; i < RELAY_STANCE_OPTIONS.length; i++) {
+      if (RELAY_STANCE_OPTIONS[i].value === stance) {
+        return i;
+      }
+    }
+    return 0;
+  }
+
   private subscribeEvents(): void {
     commonEventManager.createSubscriber({ events: [EVENT_VPN_STATE] }, (err: BusinessError, sub) => {
       if (err || !sub) {
@@ -640,6 +674,10 @@ struct Index {
     this.editHeaderEncryption = target.headerEncryption;
     this.editEnableCompress = target.enableCompress;
     this.editTraceLevelIndex = this.getTraceIndex(target.traceLevel);
+    this.editToken = target.token;
+    this.editEnableWebSocket = target.enableWebSocket;
+    this.editEnableGamingMode = target.enableGamingMode;
+    this.editRelayStanceIndex = this.getRelayStanceIndex(target.relayStance);
     this.editTip = '';
     this.isEditing = true;
   }
@@ -694,7 +732,11 @@ struct Index {
       enableMulticast: this.editEnableMulticast,
       enableCompress: this.editEnableCompress,
       enableRouting: this.editEnableRouting,
-      headerEncryption: this.editHeaderEncryption
+      headerEncryption: this.editHeaderEncryption,
+      token: this.editToken.trim(),
+      enableWebSocket: this.editEnableWebSocket,
+      enableGamingMode: this.editEnableGamingMode,
+      relayStance: RELAY_STANCE_OPTIONS[this.editRelayStanceIndex].value
     };
 
     if (this.isCreating) {
@@ -836,7 +878,7 @@ struct Index {
       }
     }
     if (profile.ipv6.trim().length > 0) {
-      lines.push(`-y=${profile.ipv6.trim()}`);
+      lines.push(`-a=${profile.ipv6.trim()}`);
     }
     if (profile.mac.trim().length > 0) {
       lines.push(`-m=${profile.mac.trim()}`);
@@ -861,6 +903,18 @@ struct Index {
     }
     if (profile.version === 'v2' && profile.enableCompress) {
       lines.push('-z1');
+    }
+    if (profile.version === 'v26' && profile.token.trim().length > 0) {
+      lines.push(`-T=${profile.token.trim()}`);
+    }
+    if (profile.version === 'v26' && profile.enableWebSocket) {
+      lines.push('-w');
+    }
+    if (profile.version === 'v26' && profile.enableGamingMode) {
+      lines.push('-G');
+    }
+    if (profile.version === 'v26' && profile.relayStance !== 1) {
+      lines.push(`-Z=${profile.relayStance}`);
     }
     if (profile.defaultGateway.trim().length > 0 && profile.enableDefaultRoute) {
       lines.push(`-R=0.0.0.0/1,${profile.defaultGateway.trim()}`);
@@ -1362,11 +1416,11 @@ struct Index {
                     .fontWeight(FontWeight.Bold)
                     .fontColor(OHOS_TEXT_PRIMARY)
                   Blank()
-                  Text(peer.mode === 'P2P' ? 'P2P 直连' : 'PsP 中继')
+                  Text(peer.mode === 'P2P' ? 'P2P 直连' : (peer.mode === 'Relay' ? 'Relay 中继' : 'PsP 中继'))
                     .fontSize(11)
                     .fontWeight(FontWeight.Medium)
-                    .fontColor(peer.mode === 'P2P' ? '#027A48' : '#B54708')
-                    .backgroundColor(peer.mode === 'P2P' ? '#ECFDF3' : '#FEF3C7')
+                    .fontColor(peer.mode === 'P2P' ? '#027A48' : (peer.mode === 'Relay' ? '#175CD3' : '#B54708'))
+                    .backgroundColor(peer.mode === 'P2P' ? '#ECFDF3' : (peer.mode === 'Relay' ? '#EFF8FF' : '#FEF3C7'))
                     .padding({ left: 8, right: 8, top: 3, bottom: 3 })
                     .borderRadius(10)
                 }
@@ -1382,7 +1436,9 @@ struct Index {
                   .fontFamily('monospace')
                   .fontColor(OHOS_TEXT_SECONDARY)
                   .width('100%')
-                Text(`版本：${peer.version}  ·  系统：${peer.osName}`)
+                Text(peer.nat.length > 0 && peer.nat !== '-'
+                  ? `版本：${peer.version}  ·  系统：${peer.osName}  ·  NAT：${peer.nat}`
+                  : `版本：${peer.version}  ·  系统：${peer.osName}`)
                   .fontSize(11)
                   .fontColor('#98A2B3')
                   .width('100%')
@@ -1619,6 +1675,44 @@ struct Index {
                       .onClick(() => { this.editIpFamily = 6; })
                   }
                   .width('100%')
+                }
+                .width('100%')
+
+                this.FormField('认证令牌 (-T，可选)', 'Supernode 注册令牌（ASCII，最长 32 位）', this.editToken,
+                  (v) => { this.editToken = v.length > 32 ? v.substring(0, 32) : v; })
+
+                Row() {
+                  Text('WebSocket 中继模式 (-w)').fontSize(14).fontColor(OHOS_TEXT_PRIMARY)
+                  Blank()
+                  Toggle({ type: ToggleType.Switch, isOn: this.editEnableWebSocket })
+                    .selectedColor(OHOS_BLUE)
+                    .onChange((isOn: boolean) => { this.editEnableWebSocket = isOn; })
+                }
+                .width('100%')
+
+                Row() {
+                  Text('游戏模式主动探测 (-G)').fontSize(14).fontColor(OHOS_TEXT_PRIMARY)
+                  Blank()
+                  Toggle({ type: ToggleType.Switch, isOn: this.editEnableGamingMode })
+                    .selectedColor(OHOS_BLUE)
+                    .onChange((isOn: boolean) => { this.editEnableGamingMode = isOn; })
+                }
+                .width('100%')
+
+                Column({ space: 6 }) {
+                  Text('中继姿态 (-Z)')
+                    .fontSize(12)
+                    .fontColor(OHOS_TEXT_SECONDARY)
+                    .alignSelf(ItemAlign.Start)
+                  Select(RELAY_STANCE_SELECT_OPTIONS)
+                    .selected(this.editRelayStanceIndex)
+                    .value(RELAY_STANCE_OPTIONS[this.editRelayStanceIndex].label)
+                    .font({ size: 14 })
+                    .fontColor(OHOS_TEXT_PRIMARY)
+                    .selectedOptionBgColor(OHOS_BLUE_SOFT)
+                    .selectedOptionFontColor(OHOS_BLUE)
+                    .onSelect((index: number) => { this.editRelayStanceIndex = index; })
+                    .width('100%')
                 }
                 .width('100%')
               } else {

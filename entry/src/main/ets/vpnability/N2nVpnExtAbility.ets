@@ -369,7 +369,11 @@ export default class N2nVpnExtAbility extends VpnExtensionAbility {
           enableMulticast: profile.enableMulticast,
           enableCompress: profile.enableCompress,
           enableRouting: profile.enableRouting,
-          headerEncryption: profile.headerEncryption
+          headerEncryption: profile.headerEncryption,
+          token: this.currentVersion === 'v26' ? profile.token : '',
+          enableWebSocket: this.currentVersion === 'v26' ? profile.enableWebSocket : false,
+          enableGamingMode: this.currentVersion === 'v26' ? profile.enableGamingMode : false,
+          relayStance: this.currentVersion === 'v26' ? profile.relayStance : 1
         },
         fd,
         {

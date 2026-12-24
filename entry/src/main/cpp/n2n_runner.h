@@ -33,6 +33,10 @@ typedef struct n2n_ohos_config {
     int enable_compress;
     int enable_routing;
     int header_encryption; /* v2 报头加密 (-H) */
+    char token[64];        /* v26 注册认证令牌 (-T) */
+    int enable_ws;         /* v26 WebSocket 中继模式 (-w) */
+    int enable_gaming;     /* v26 游戏模式主动探测 (-G) */
+    int relay_stance;      /* v26 中继姿态 (-Z: 0/1/2/3) */
 } n2n_ohos_config_t;
 
 typedef struct n2n_ohos_stats {

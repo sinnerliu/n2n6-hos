@@ -84,7 +84,11 @@ int cc20_crypt (unsigned char *out, const unsigned char *in, size_t in_len,
 }
 
 
-#elif defined (__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(_M_AMD64) || defined(_M_X64)  // SSE2 ---------------------------------------------------------------------------------
+/* MSVC doesn't define __SSE2__, so check its equivalents:
+ *   _M_IX86_FP >= 2 → x86 with SSE2
+ *   _M_AMD64 / _M_X64 → x64 (SSE2 always available) */
+#elif defined (__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(_M_AMD64) || defined(_M_X64)
+// SSE2 support ---------------------------------------------------------------------------------
 
 
 // taken (and heavily modified and enhanced) from
@@ -105,6 +109,7 @@ int cc20_crypt (unsigned char *out, const unsigned char *in, size_t in_len,
 #define ONE   _mm_setr_epi32(1, 0, 0, 0)
 #define TWO   _mm_setr_epi32(2, 0, 0, 0)
 
+/* MSVC doesn't define __SSSE3__. x64 always has SSSE3, so enable for MSVC x64. */
 #if defined (__SSSE3__) || defined(_M_AMD64) || defined(_M_X64) // --- SSSE3
 
 #define L8  _mm_set_epi32(0x0e0d0c0fL, 0x0a09080bL, 0x06050407L, 0x02010003L)
@@ -253,6 +258,168 @@ int cc20_crypt (unsigned char *out, const unsigned char *in, size_t in_len,
 }
 
 
+#elif defined (__ARM_NEON)
+// NEON support ---------------------------------------------------------------------------------
+
+
+#include <arm_neon.h>
+
+
+#define SL  vshlq_n_u32
+#define SR  vshrq_n_u32
+#define XOR veorq_u32
+#define AND vandq_u32
+#define ADD vaddq_u32
+#define ROL(X,r) (XOR(SL(X,r),SR(X,(32-r))))
+
+#define ROL8(X)  ROL(X,8)
+#define ROL16(X) ROL(X,16)
+
+
+/* Lane rotates matching SSE2 _MM_SHUFFLE. */
+static inline uint32x4_t neon_shuffle_0_3_2_1 (uint32x4_t v) { return vextq_u32(v, v, 1); }
+static inline uint32x4_t neon_shuffle_1_0_3_2 (uint32x4_t v) { return vextq_u32(v, v, 2); }
+static inline uint32x4_t neon_shuffle_2_1_0_3 (uint32x4_t v) { return vextq_u32(v, v, 3); }
+
+#define CC20_PERMUTE_ROWS(A,B,C,D)                     \
+    B = neon_shuffle_0_3_2_1(B);                       \
+    C = neon_shuffle_1_0_3_2(C);                       \
+    D = neon_shuffle_2_1_0_3(D)
+
+#define CC20_PERMUTE_ROWS_INV(A,B,C,D)                 \
+    B = neon_shuffle_2_1_0_3(B);                       \
+    C = neon_shuffle_1_0_3_2(C);                       \
+    D = neon_shuffle_0_3_2_1(D)
+
+#define CC20_ODD_ROUND(A,B,C,D)            \
+    /* odd round */                        \
+    A = ADD(A, B); D = ROL16(XOR(D, A));   \
+    C = ADD(C, D); B = ROL(XOR(B, C), 12); \
+    A = ADD(A, B); D = ROL8(XOR(D, A));    \
+    C = ADD(C, D); B = ROL(XOR(B, C),  7)
+
+#define CC20_EVEN_ROUND(A,B,C,D)       \
+    CC20_PERMUTE_ROWS    (A, B, C, D); \
+    CC20_ODD_ROUND       (A, B, C, D); \
+    CC20_PERMUTE_ROWS_INV(A, B, C, D)
+
+#define CC20_DOUBLE_ROUND(A,B,C,D)   \
+    CC20_ODD_ROUND (A, B, C, D);     \
+    CC20_EVEN_ROUND(A, B, C, D)
+
+#define STOREXOR(O,I,X)                                                   \
+    vst1q_u32((uint32_t*)(O), XOR(vld1q_u32((const uint32_t*)(I)), X));  \
+    I += 16; O += 16
+
+
+static const uint32_t neon_one_arr[4] = {1, 0, 0, 0};
+static const uint32_t neon_two_arr[4] = {2, 0, 0, 0};
+
+
+int cc20_crypt (unsigned char *out, const unsigned char *in, size_t in_len,
+                const unsigned char *iv, cc20_context_t *ctx) {
+
+    uint32x4_t a, b, c, d, k0, k1, k2, k3, k4, k5, k6, k7;
+
+    uint8_t   *keystream8 = (uint8_t*)ctx->keystream32;
+
+    const uint8_t *magic_constant = (uint8_t*)"expand 32-byte k";
+
+    const uint32x4_t ONE = vld1q_u32(neon_one_arr);
+    const uint32x4_t TWO = vld1q_u32(neon_two_arr);
+
+    a = vld1q_u32((const uint32_t*)magic_constant);
+    b = vld1q_u32((const uint32_t*)(ctx->key));
+    c = vld1q_u32((const uint32_t*)((ctx->key)+16));
+    d = vld1q_u32((const uint32_t*)iv);
+
+    while(in_len >= 128) {
+        k0 = a; k1 = b; k2 = c; k3 = d;
+        k4 = a; k5 = b; k6 = c; k7 = ADD(d, ONE);
+
+        /* 10 double rounds -- two in parallel to make better use of all 8 NEON registers */
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3); CC20_DOUBLE_ROUND(k4, k5, k6, k7);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3); CC20_DOUBLE_ROUND(k4, k5, k6, k7);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3); CC20_DOUBLE_ROUND(k4, k5, k6, k7);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3); CC20_DOUBLE_ROUND(k4, k5, k6, k7);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3); CC20_DOUBLE_ROUND(k4, k5, k6, k7);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3); CC20_DOUBLE_ROUND(k4, k5, k6, k7);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3); CC20_DOUBLE_ROUND(k4, k5, k6, k7);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3); CC20_DOUBLE_ROUND(k4, k5, k6, k7);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3); CC20_DOUBLE_ROUND(k4, k5, k6, k7);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3); CC20_DOUBLE_ROUND(k4, k5, k6, k7);
+
+        k0 = ADD(k0, a); k1 = ADD(k1, b); k2 = ADD(k2, c); k3 = ADD(k3, d);
+        k4 = ADD(k4, a); k5 = ADD(k5, b); k6 = ADD(k6, c); k7 = ADD(ADD(k7, d), ONE);
+
+        STOREXOR(out, in, k0); STOREXOR(out, in, k1); STOREXOR(out, in, k2); STOREXOR(out, in, k3);
+        STOREXOR(out, in, k4); STOREXOR(out, in, k5); STOREXOR(out, in, k6); STOREXOR(out, in, k7);
+
+        /* increment counter, make sure it is and stays little endian in memory */
+        d = ADD(d, TWO);
+
+        in_len -= 128;
+    }
+
+    if(in_len >= 64) {
+        k0 = a; k1 = b; k2 = c; k3 = d;
+
+        /* 10 double rounds */
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+
+        k0 = ADD(k0, a); k1 = ADD(k1, b); k2 = ADD(k2, c); k3 = ADD(k3, d);
+
+        STOREXOR(out, in, k0); STOREXOR(out, in, k1); STOREXOR(out, in, k2); STOREXOR(out, in, k3);
+
+        /* increment counter, make sure it is and stays little endian in memory */
+        d = ADD(d, ONE);
+
+        in_len -= 64;
+    }
+
+    if(in_len) {
+        k0 = a; k1 = b; k2 = c; k3 = d;
+
+        /* 10 double rounds */
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+        CC20_DOUBLE_ROUND(k0, k1, k2, k3);
+
+        k0 = ADD(k0, a); k1 = ADD(k1, b); k2 = ADD(k2, c); k3 = ADD(k3, d);
+
+        vst1q_u32((uint32_t*)&(ctx->keystream32[0]), k0);
+        vst1q_u32((uint32_t*)&(ctx->keystream32[1]), k1);
+        vst1q_u32((uint32_t*)&(ctx->keystream32[2]), k2);
+        vst1q_u32((uint32_t*)&(ctx->keystream32[3]), k3);
+
+        /* keep in mind that out and in got increased inside the last loop
+         * and point to current position now */
+        while(in_len > 0) {
+            in_len--;
+            out[in_len] = in[in_len] ^ keystream8[in_len];
+        }
+    }
+
+    return(0);
+}
+
+
 #else // plain C --------------------------------------------------------------------------------------------------
 
 
@@ -356,20 +523,31 @@ int cc20_crypt (unsigned char *out, const unsigned char *in, size_t in_len,
 
     uint8_t   *keystream8 = (uint8_t*)ctx->keystream32;
     size_t    tmp_len     = in_len;
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_AMD64) || defined(_M_IX86)
+    /* x86: hardware unaligned access is safe, XOR directly */
+    size_t    i, j;
+#else
     uint32_t  aligned_in[16], aligned_out[16];
     size_t    i, j;
+#endif
 
     cc20_init_context(ctx, iv);
 
     while(in_len >= 64) {
         cc20_block_next(ctx);
 
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_AMD64) || defined(_M_IX86)
+        /* x86: direct XOR, no memcpy roundtrip */
+        for(i = 0; i < 16; i++)
+            ((uint32_t*)out)[i] = ((uint32_t*)in)[i] ^ ctx->keystream32[i];
+#else
         /* Copy input to aligned buffer, XOR, copy back.
          * Avoids unaligned uint32_t* access which is slow on MIPS. */
         memcpy(aligned_in, in, 64);
         for(i = 0; i < 16; i++)
             aligned_out[i] = aligned_in[i] ^ ctx->keystream32[i];
         memcpy(out, aligned_out, 64);
+#endif
 
         in  += 64;
         out += 64;
@@ -388,7 +566,7 @@ int cc20_crypt (unsigned char *out, const unsigned char *in, size_t in_len,
 }
 
 
-#endif // openSSL 1.1, plain C ------------------------------------------------------------------------------------
+#endif // openSSL 1.1, SSE2, NEON, plain C ------------------------------------------------------------------------
 
 
 int cc20_init (const unsigned char *key, cc20_context_t **ctx) {

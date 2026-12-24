@@ -168,9 +168,11 @@ int n2n_ohos_query_mgmt(char *out_buf, size_t out_size) {
         used += copy_len;
         out_buf[used] = '\0';
 
-        const char *sn_pos = strstr(out_buf, "Supernodes\n");
-        if (sn_pos && strchr(sn_pos + 11, '\n') != NULL) {
-            break;
+        if (strstr(out_buf, "Tx/rx:") != NULL) {
+            const char *tx_pos = strstr(out_buf, "Tx/rx:");
+            if (strchr(tx_pos, '\n') != NULL) {
+                break;
+            }
         }
     }
 
@@ -262,7 +264,8 @@ static void *edge_thread_entry(void *arg) {
     }
 
     if (g_cfg.ipv6[0] != '\0') {
-        add_arg(argv, &argc, max_args, "-y");
+        /* v2.3_7.8 起移除 -y，统一使用 -a 自动识别 IPv4/IPv6 */
+        add_arg(argv, &argc, max_args, "-a");
         add_arg(argv, &argc, max_args, g_cfg.ipv6);
     }
 
@@ -280,16 +283,28 @@ static void *edge_thread_entry(void *arg) {
     if (g_cfg.enable_multicast) {
         add_arg(argv, &argc, max_args, "-E");
     }
-    if (g_cfg.enable_compress) {
-        add_arg(argv, &argc, max_args, "-z");
-    }
     if (g_cfg.enable_routing) {
         add_arg(argv, &argc, max_args, "-r");
+    }
+    if (g_cfg.token[0] != '\0') {
+        add_arg(argv, &argc, max_args, "-T");
+        add_arg(argv, &argc, max_args, g_cfg.token);
+    }
+    if (g_cfg.enable_ws) {
+        add_arg(argv, &argc, max_args, "-w");
+    }
+    if (g_cfg.enable_gaming) {
+        add_arg(argv, &argc, max_args, "-G");
+    }
+    if (g_cfg.relay_stance >= 0 && g_cfg.relay_stance <= 3 && g_cfg.relay_stance != 1) {
+        snprintf(buf, sizeof(buf), "%d", g_cfg.relay_stance);
+        add_arg(argv, &argc, max_args, "-Z");
+        add_arg(argv, &argc, max_args, buf);
     }
 
     char cmd_log[512];
     snprintf(cmd_log, sizeof(cmd_log),
-             "edge 参数: community=%s sn=%s%s%s cipher=%s fam=%d port=%d ipv4=%s ipv6=%s mac=%s mtu=%d r=%d E=%d log=%d",
+             "edge 参数: community=%s sn=%s%s%s cipher=%s fam=%d port=%d ipv4=%s ipv6=%s mac=%s mtu=%d r=%d E=%d w=%d G=%d Z=%d T=%s log=%d",
              g_cfg.community, g_cfg.supernode,
              g_cfg.supernode2[0] ? "," : "",
              g_cfg.supernode2[0] ? g_cfg.supernode2 : "",
@@ -298,7 +313,10 @@ static void *edge_thread_entry(void *arg) {
              g_cfg.ipv4[0] ? g_cfg.ipv4 : "-",
              g_cfg.ipv6[0] ? g_cfg.ipv6 : "-",
              g_cfg.mac[0] ? g_cfg.mac : "auto",
-             g_cfg.mtu, g_cfg.enable_routing, g_cfg.enable_multicast, g_cfg.trace_level);
+             g_cfg.mtu, g_cfg.enable_routing, g_cfg.enable_multicast,
+             g_cfg.enable_ws, g_cfg.enable_gaming, g_cfg.relay_stance,
+             g_cfg.token[0] ? "***" : "-",
+             g_cfg.trace_level);
     n2n_ohos_log(2, cmd_log);
     n2n_ohos_report_state("starting", "正在初始化 edge");
     g_edge_running = 1;

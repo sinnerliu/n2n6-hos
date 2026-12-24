@@ -48,11 +48,27 @@ typedef struct cc20_context_t {
 } cc20_context_t;
 
 
-#elif defined (__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(_M_AMD64) || defined(_M_X64)  // SSE2 ---------------------------------------------------------------------------------
+/* MSVC doesn't define __SSE2__, so check its equivalents:
+ *   _M_IX86_FP >= 2 → x86 with SSE2
+ *   _M_AMD64 / _M_X64 → x64 (SSE2 always available) */
+#elif defined (__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(_M_AMD64) || defined(_M_X64)
+// SSE2 support ---------------------------------------------------------------------------------
 
 
 typedef struct cc20_context {
     uint32_t keystream32[16];
+    uint8_t key[CC20_KEY_BYTES];
+} cc20_context_t;
+
+
+#elif defined (__ARM_NEON)
+// NEON support ---------------------------------------------------------------------------------
+
+
+#include <arm_neon.h>
+
+typedef struct cc20_context {
+    uint32x4_t keystream32[4];
     uint8_t key[CC20_KEY_BYTES];
 } cc20_context_t;
 
@@ -67,7 +83,7 @@ typedef struct cc20_context {
 } cc20_context_t;
 
 
-#endif // openSSL 1.1, plain C ------------------------------------------------------------------------------------
+#endif // openSSL 1.1, SSE2, NEON, plain C ------------------------------------------------------------------------
 
 
 int cc20_crypt (unsigned char *out, const unsigned char *in, size_t in_len,
