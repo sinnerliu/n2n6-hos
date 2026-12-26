@@ -1,4 +1,4 @@
-import { vpnExtension } from '@kit.NetworkKit';
+import { connection, vpnExtension } from '@kit.NetworkKit';
 import { common, Want } from '@kit.AbilityKit';
 import { commonEventManager, pasteboard, BusinessError } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
@@ -661,6 +661,7 @@ struct Index {
         } else if (state === 'error') {
           this.isConnected = false;
           this.statusText = '连接异常';
+          this.showAlert('连接失败', detail ?? '启动 VPN 隧道失败，请检查配置或是否开启了其他 VPN');
         } else {
           this.isConnected = false;
           this.statusText = '未连接';
@@ -1103,7 +1104,37 @@ struct Index {
     }
   }
 
-  private toggleVpn(): void {
+  private showAlert(title: string, message: string): void {
+    AlertDialog.show({
+      title: title,
+      message: message,
+      autoCancel: true,
+      confirm: {
+        value: '知道了',
+        action: () => {}
+      }
+    });
+  }
+
+  private async hasOtherActiveVpn(): Promise<boolean> {
+    if (this.isConnected) {
+      return false;
+    }
+    try {
+      const nets = await connection.getAllNets();
+      for (let i = 0; i < nets.length; i++) {
+        const caps = await connection.getNetCapabilities(nets[i]);
+        if (caps.bearerTypes && caps.bearerTypes.includes(connection.NetBearType.BEARER_VPN)) {
+          return true;
+        }
+      }
+    } catch (_err) {
+      // 网络状态查询异常时不阻断，交由启动流程兜底报错
+    }
+    return false;
+  }
+
+  private async toggleVpn(): Promise<void> {
     const active = this.getActiveProfile();
     const cipherOpt = getCipherOption(active.cipher);
 
@@ -1119,19 +1150,31 @@ struct Index {
       if (!active.supernode.trim()) {
         this.statusText = '配置不完整';
         this.statusDetail = '请先在“配置”中填写中心节点';
+        this.showAlert('配置不完整', this.statusDetail);
         return;
       }
       if (cipherOpt.requireKey && active.key.length === 0) {
         this.statusText = '配置不完整';
         this.statusDetail = `${cipherOpt.label} 必须填写密钥`;
+        this.showAlert('配置不完整', this.statusDetail);
         return;
       }
+
+      const otherVpnActive = await this.hasOtherActiveVpn();
+      if (otherVpnActive) {
+        this.statusText = '检测到其他 VPN';
+        this.statusDetail = '检测到当前已有其他 VPN 正在运行，HarmonyOS 不支持同时开启多个 VPN，请先断开其他 VPN 后再试。';
+        this.showAlert('无法连接', this.statusDetail);
+        return;
+      }
+
       this.logs = [];
       this.statusText = '连接中...';
       this.statusDetail = `正在启动 ${active.name}（${cipherOpt.label}）`;
       vpnExtension.startVpnExtensionAbility(want).catch((err: BusinessError) => {
         this.statusText = '启动失败';
-        this.statusDetail = err.message;
+        this.statusDetail = err.message || `错误码: ${err.code}`;
+        this.showAlert('启动失败', this.statusDetail);
       });
     } else {
       this.statusText = '断开中...';
@@ -1146,6 +1189,7 @@ struct Index {
         this.supernodes = [];
       }).catch((err: BusinessError) => {
         this.statusDetail = err.message;
+        this.showAlert('断开失败', err.message || `错误码: ${err.code}`);
       });
     }
   }
