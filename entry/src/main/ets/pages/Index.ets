@@ -397,6 +397,58 @@ struct Index {
     }
   }
 
+  private getDisplayVirtualIp(profile: N2nProfile): string {
+    const rawIp = profile.ipv4.trim() || profile.ipv6.trim();
+    if (!rawIp) {
+      return '-';
+    }
+    const slashIdx = rawIp.indexOf('/');
+    return slashIdx > 0 ? rawIp.substring(0, slashIdx).trim() : rawIp;
+  }
+
+  private getBrotherSupernode(primary: string, backup: string): string {
+    if (!this.isConnected || this.supernodes.length === 0) {
+      return '';
+    }
+    let primaryHasBrother = false;
+    for (let i = 0; i < this.supernodes.length; i++) {
+      if (this.supernodes[i].hasBrother) {
+        primaryHasBrother = true;
+        break;
+      }
+    }
+    for (let i = 0; i < this.supernodes.length; i++) {
+      const sn = this.supernodes[i];
+      const h = sn.host.trim();
+      if (!h || h === '-') {
+        continue;
+      }
+      const isConfiguredPrimary = primary.length > 0 && h === primary;
+      const isConfiguredBackup = backup.length > 0 && h === backup;
+      const isAckRow = sn.mac === '-' && sn.version.length === 0 && sn.tokenStatus.length === 0;
+      if (!isConfiguredPrimary && (isAckRow || (primaryHasBrother && !isConfiguredBackup))) {
+        return h;
+      }
+    }
+    return '';
+  }
+
+  private getPrimaryNodeText(): string {
+    const profile = this.getActiveProfile();
+    const primary = profile.supernode.trim();
+    const backup = profile.supernode2.trim();
+    if (!primary) {
+      return '未配置';
+    }
+    const brother = this.getBrotherSupernode(primary, backup);
+    return brother.length > 0 ? `${primary}(${brother})` : primary;
+  }
+
+  private getBackupNodeText(): string {
+    const backup = this.getActiveProfile().supernode2.trim();
+    return backup.length > 0 ? backup : '-';
+  }
+
   private formatSpeed(bytesPerSec: number): string {
     if (bytesPerSec < 1024) {
       return `${Math.round(bytesPerSec)} B/s`;
@@ -1298,7 +1350,7 @@ struct Index {
                 .fontSize(13)
                 .fontColor(OHOS_TEXT_SECONDARY)
                 .width('100%')
-              Text(this.isConnected ? (formatIpv4Cidr(this.getActiveProfile()) || this.getActiveProfile().ipv6 || '-') : '未连接')
+              Text(this.isConnected ? this.getDisplayVirtualIp(this.getActiveProfile()) : '未连接')
                 .fontSize(15)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(this.isConnected ? OHOS_TEXT_PRIMARY : '#98A2B3')
@@ -1320,32 +1372,35 @@ struct Index {
           .width('100%')
 
           // 卡片 4：中心节点
-          Column({ space: 4 }) {
-          Row() {
-            Text('中心节点')
-              .fontSize(13)
-              .fontColor(OHOS_TEXT_SECONDARY)
-            Blank()
-            if (this.isConnected) {
-              Text(`运行时长 ${this.uptimeText}`)
-                .fontSize(11)
-                .fontColor(OHOS_BLUE)
+          Column({ space: 6 }) {
+            Row() {
+              Text('中心节点')
+                .fontSize(13)
+                .fontColor(OHOS_TEXT_SECONDARY)
+              Blank()
+              if (this.isConnected) {
+                Text(`运行时长 ${this.uptimeText}`)
+                  .fontSize(11)
+                  .fontColor(OHOS_BLUE)
+              }
             }
-          }
-          .width('100%')
-            Text(this.getActiveProfile().supernode || '未配置')
-              .fontSize(15)
-              .fontWeight(FontWeight.Bold)
+            .width('100%')
+
+            Text(`主节点：${this.getPrimaryNodeText()}`)
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
               .fontColor(OHOS_TEXT_PRIMARY)
-              .maxLines(1)
+              .maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .width('100%')
-            if (this.supernodeRuntimeInfo.length > 0) {
-              Text(this.supernodeRuntimeInfo)
-                .fontSize(11)
-                .fontColor(OHOS_GREEN)
-                .width('100%')
-            }
+
+            Text(`备节点：${this.getBackupNodeText()}`)
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.getActiveProfile().supernode2.trim().length > 0 ? OHOS_TEXT_PRIMARY : OHOS_TEXT_SECONDARY)
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
           }
           .width('100%')
           .padding(14)
