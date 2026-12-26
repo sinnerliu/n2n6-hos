@@ -1,0 +1,130 @@
+name: 构建鸿蒙 APP 发布包
+
+on:
+  workflow_dispatch:
+    inputs:
+      sign_alg:
+        description: 签名算法
+        required: false
+        default: SHA256withECDSA
+        type: choice
+        options:
+          - SHA256withECDSA
+          - SHA256withRSA
+
+jobs:
+  build-app:
+    name: 编译并签名 APP (ubuntu-latest)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 校验签名 Secrets
+        env:
+          OHOS_KEYSTORE_BASE64: ${{ secrets.OHOS_KEYSTORE_BASE64 }}
+          OHOS_CERT_BASE64: ${{ secrets.OHOS_CERT_BASE64 }}
+          OHOS_PROFILE_BASE64: ${{ secrets.OHOS_PROFILE_BASE64 }}
+          OHOS_KEYSTORE_PASSWORD: ${{ secrets.OHOS_KEYSTORE_PASSWORD }}
+          OHOS_KEY_ALIAS: ${{ secrets.OHOS_KEY_ALIAS }}
+          OHOS_KEY_PASSWORD: ${{ secrets.OHOS_KEY_PASSWORD }}
+        run: |
+          MISSING=0
+          for VAR in OHOS_KEYSTORE_BASE64 OHOS_CERT_BASE64 OHOS_PROFILE_BASE64 OHOS_KEYSTORE_PASSWORD OHOS_KEY_ALIAS OHOS_KEY_PASSWORD; do
+            if [ -z "${!VAR}" ]; then
+              echo "::error::缺少 GitHub Secret: $VAR"
+              MISSING=1
+            fi
+          done
+          if [ "$MISSING" -ne 0 ]; then
+            echo "请在仓库 Settings -> Secrets and variables -> Actions 中配置以上 Secrets 后重试。"
+            exit 1
+          fi
+
+      - name: 安装 Linux 打包依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev jq
+
+      - name: 安装 HarmonyOS Command Line Tools
+        uses: ErBWs/setup-ohos@v2
+        with:
+          cache: true
+
+      - name: 安装 ohpm 依赖
+        run: |
+          ohpm config set registry https://ohpm.openharmony.cn/ohpm/
+          ohpm install --all
+
+      - name: 执行 hvigorw 打包未签名 APP
+        run: |
+          hvigorw clean --no-daemon
+          hvigorw assembleApp --mode project -p product=default -p buildMode=release --no-daemon
+
+      - name: 还原签名文件并签名 APP
+        env:
+          OHOS_KEYSTORE_BASE64: ${{ secrets.OHOS_KEYSTORE_BASE64 }}
+          OHOS_CERT_BASE64: ${{ secrets.OHOS_CERT_BASE64 }}
+          OHOS_PROFILE_BASE64: ${{ secrets.OHOS_PROFILE_BASE64 }}
+          OHOS_KEYSTORE_PASSWORD: ${{ secrets.OHOS_KEYSTORE_PASSWORD }}
+          OHOS_KEY_ALIAS: ${{ secrets.OHOS_KEY_ALIAS }}
+          OHOS_KEY_PASSWORD: ${{ secrets.OHOS_KEY_PASSWORD }}
+          SIGN_ALG: ${{ github.event.inputs.sign_alg || 'SHA256withECDSA' }}
+        run: |
+          set -euo pipefail
+          SIGN_DIR="$RUNNER_TEMP/ohos-sign"
+          mkdir -p "$SIGN_DIR" dist
+
+          printf '%s' "$OHOS_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$SIGN_DIR/release.p12"
+          printf '%s' "$OHOS_CERT_BASE64"     | tr -d '\r\n ' | base64 -d > "$SIGN_DIR/release.cer"
+          printf '%s' "$OHOS_PROFILE_BASE64"  | tr -d '\r\n ' | base64 -d > "$SIGN_DIR/release.p7b"
+
+          UNSIGNED_APP=$(find build/outputs -name '*-unsigned.app' -o -name '*.app' | head -n 1)
+          if [ -z "$UNSIGNED_APP" ]; then
+            echo "::error::未找到打包生成的 .app 文件"
+            find . -name '*.app' || true
+            exit 1
+          fi
+          echo "找到未签名产物: $UNSIGNED_APP"
+
+          SIGN_TOOL=$(find / "$HOME" -name 'hap-sign-tool.jar' 2>/dev/null | head -n 1)
+          if [ -z "$SIGN_TOOL" ]; then
+            echo "::error::未找到 hap-sign-tool.jar"
+            exit 1
+          fi
+          echo "使用签名工具: $SIGN_TOOL"
+
+          VERSION_NAME=$(python3 -c "import json; print(json.load(open('AppScope/app.json5', encoding='utf-8'))['app']['versionName'])")
+          BUILD_DATE=$(TZ=Asia/Shanghai date +'%Y%m%d')
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          APP_BASE="n2nbox-v${VERSION_NAME}-${BUILD_DATE}-${SHORT_SHA}-signed"
+          SIGNED_APP="dist/${APP_BASE}.app"
+
+          java -jar "$SIGN_TOOL" sign-app \
+            -mode localSign \
+            -keyAlias "$OHOS_KEY_ALIAS" \
+            -keyPwd "$OHOS_KEY_PASSWORD" \
+            -appCertFile "$SIGN_DIR/release.cer" \
+            -profileFile "$SIGN_DIR/release.p7b" \
+            -inFile "$UNSIGNED_APP" \
+            -inForm zip \
+            -signAlg "$SIGN_ALG" \
+            -keystoreFile "$SIGN_DIR/release.p12" \
+            -keystorePwd "$OHOS_KEYSTORE_PASSWORD" \
+            -outFile "$SIGNED_APP" \
+            -signCode 1
+
+          echo "APP_BASE=${APP_BASE}" >> "$GITHUB_ENV"
+          ls -lh "$SIGNED_APP"
+
+      - name: 清理临时签名文件
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ohos-sign"
+
+      - name: 上传已签名 APP 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_BASE }}
+          path: dist/${{ env.APP_BASE }}.app
+          if-no-files-found: error
