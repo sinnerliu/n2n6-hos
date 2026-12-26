@@ -88,7 +88,15 @@ jobs:
           fi
           echo "找到未签名产物: $UNSIGNED_APP"
 
-          SIGN_TOOL=$(find / "$HOME" -name 'hap-sign-tool.jar' 2>/dev/null | head -n 1)
+          SIGN_TOOL=""
+          if [ -n "${HOS_SDK_HOME:-}" ] && [ -f "$HOS_SDK_HOME/default/openharmony/toolchains/lib/hap-sign-tool.jar" ]; then
+            SIGN_TOOL="$HOS_SDK_HOME/default/openharmony/toolchains/lib/hap-sign-tool.jar"
+          elif [ -n "${HOS_SDK_HOME:-}" ]; then
+            SIGN_TOOL=$(find "$HOS_SDK_HOME" -name 'hap-sign-tool.jar' 2>/dev/null | head -n 1 || true)
+          fi
+          if [ -z "$SIGN_TOOL" ] && [ -n "${OHOS_NDK_HOME:-}" ]; then
+            SIGN_TOOL=$(find "$OHOS_NDK_HOME" -name 'hap-sign-tool.jar' 2>/dev/null | head -n 1 || true)
+          fi
           if [ -z "$SIGN_TOOL" ]; then
             echo "::error::未找到 hap-sign-tool.jar"
             exit 1
