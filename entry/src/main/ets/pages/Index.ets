@@ -222,7 +222,7 @@ struct AboutDialog {
         .width('100%')
         .textAlign(TextAlign.Start)
 
-      Text('版本：v1.1.0')
+      Text('版本：v1.1.1')
         .fontSize(13)
         .fontWeight(FontWeight.Medium)
         .fontColor('#027A48')

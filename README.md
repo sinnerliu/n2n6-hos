@@ -1,6 +1,6 @@
 # n2nbox
 
-基于 HarmonyOS（鸿蒙 7 / Stage 模型）的轻量级 `n2n` 组网客户端（当前版本 `v1.1.0`），内置 `v26` 与 `v2` 双内核，零 OpenSSL / zstd 外部依赖。
+基于 HarmonyOS（鸿蒙 7 / Stage 模型）的轻量级 `n2n` 组网客户端（当前版本 `v1.1.1`），内置 `v26` 与 `v2` 双内核，零 OpenSSL / zstd 外部依赖。
 
 ## 内核来源
 
