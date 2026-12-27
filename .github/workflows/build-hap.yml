@@ -39,9 +39,10 @@ jobs:
       - name: 重命名 HAP 产物
         run: |
           mkdir -p dist
+          VERSION_NAME=$(python3 -c "import json; print(json.load(open('AppScope/app.json5', encoding='utf-8'))['app']['versionName'])")
           BUILD_DATE=$(TZ=Asia/Shanghai date +'%Y%m%d')
           SHORT_SHA=$(git rev-parse --short HEAD)
-          HAP_BASE="n2nbox-${BUILD_DATE}-${SHORT_SHA}-unsigned"
+          HAP_BASE="n2nbox-v${VERSION_NAME}-${BUILD_DATE}-${SHORT_SHA}-unsigned"
           HAP_FILE=$(find . -path '*/build/default/outputs/*.hap' -o -path '*/build/default/outputs/*/*.hap' | head -n 1)
           echo "找到构建产物: $HAP_FILE"
           cp "$HAP_FILE" "dist/${HAP_BASE}.hap"
