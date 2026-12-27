@@ -113,12 +113,14 @@ SOCKET open_socket(uint16_t local_port, int bind_any) {
 #ifdef _WIN32
         /* Windows default UDP rcvbuf is only 8-64KB, causing burst packet loss
          * when the main loop is briefly delayed (PEERS_LOCK, keepalive, etc.).
-         * Linux is already set to 2MB. Windows may silently reduce to a lower
-         * value if the requested size exceeds the system max, but 2MB is safe. */
+         * Windows may silently reduce to a lower value if the requested size
+         * exceeds the system max, but 2MB is safe. */
         setsockopt(sock_fd, SOL_SOCKET, SO_RCVBUF, (const char*)&buf_sz, sizeof(buf_sz));
         setsockopt(sock_fd, SOL_SOCKET, SO_SNDBUF, (const char*)&buf_sz, sizeof(buf_sz));
 #else
+        /* Linux/HarmonyOS 同步设置 2MB 收发缓冲，减少突发丢包与 EAGAIN */
         setsockopt(sock_fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+        setsockopt(sock_fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
 #endif
     }
 
@@ -169,6 +171,13 @@ SOCKET open_socket6(uint16_t local_port, int bind_any) {
         int bufsize = 2 * 1024 * 1024;
         setsockopt(sock_fd, SOL_SOCKET, SO_RCVBUF, (const char*)&bufsize, sizeof(bufsize));
         setsockopt(sock_fd, SOL_SOCKET, SO_SNDBUF, (const char*)&bufsize, sizeof(bufsize));
+    }
+#else
+    /* Linux/HarmonyOS IPv6 同样补齐 2MB 收发缓冲区，减少突发丢包与 EAGAIN */
+    {
+        int bufsize = 2 * 1024 * 1024;
+        setsockopt(sock_fd, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
+        setsockopt(sock_fd, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
     }
 #endif
 

@@ -73,6 +73,18 @@ extern void tuntap_prewarm_gateways(const tuntap_dev *device);
 #define TRANSOP_TICK_INTERVAL           (10) /* sec */
 #define PUNCH_ROUNDS                    5    /* punch rounds before giving up */
 #define PUNCH_ROUND_INTERVAL            2    /* sec: time between punch rounds */
+#define PUNCH_IPV4_STAGGER_MS           100  /* 双栈错峰：IPv6 优先发出后延迟补发 IPv4 的毫秒数 */
+
+/* 单调时钟（毫秒），用于双栈错峰定时器 */
+static uint64_t edge_now_ms(void) {
+#ifdef _WIN32
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
+#endif
+}
 #define PUNCH_ACTIVE_WINDOW             30   /* sec: peer heard from within this window counts as communicating */
 #define PUNCH_DIRECT_ALIVE_SECS         300  /* sec: an established direct link is alive (no re-punch) */
 #define CACHE_DST_TTL                   5    /* sec: cached P2P destination TTL */
@@ -622,6 +634,7 @@ static int setup_sockets(n2n_edge_t *eee, int local_port) {
             struct ifaddrs *ifa;
             for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
                 if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET6) continue;
+                if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
                 struct sockaddr_in6 *s6 = (struct sockaddr_in6*)ifa->ifa_addr;
                 if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr) ||
                     IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr))
@@ -881,21 +894,8 @@ ssize_t sendto_sock( SOCKET fd, const void * buf, size_t len, const n2n_sock_t *
     sent = sendto( fd, buf, len, 0/*flags*/,
                    (struct sockaddr*) &peer_addr, addr_len );
 
-    /* Single-thread design: a retry loop would block the main thread,
-     * preventing UDP ACK processing and destroying throughput.
-     * If the send buffer is full, drop the packet — TCP retransmits.
-     * The 128-loop in the main loop processes ACKs quickly so TCP
-     * can recover from any loss. */
-#ifndef _WIN32
-    for( int retry = 0; retry < 50 && sent < 0; retry++ )
-    {
-        if( errno != EAGAIN && errno != EWOULDBLOCK )
-            break;
-        usleep(1000);
-        sent = sendto( fd, buf, len, 0/*flags*/,
-                       (struct sockaddr*) &peer_addr, addr_len );
-    }
-#endif
+    /* 单线程主循环模型下不做阻塞重试：发送缓冲满时直接返回，由上层 TCP 重传恢复，
+     * 避免 usleep 阻塞主线程导致无法及时处理 ACK 与新连接 SYN。 */
 
     if ( sent < 0 )
     {
@@ -1012,15 +1012,31 @@ static ssize_t sendto_sock_reliable( SOCKET fd, const void * buf, size_t len,
 #endif
         if (!is_wouldblock || attempt == max_retry) {
 #ifdef _WIN32
-            int werr2 = WSAGetLastError();
-            traceEvent( TRACE_WARNING,
-                        "sendto_reliable: failed to %s after %d/%d attempts (err=%d)",
-                        sock_to_cstr(sockbuf, dest), attempt, max_retry, werr2 );
+            int werr2 = werr;
+            if (werr2 == WSAENETUNREACH || werr2 == WSAEHOSTUNREACH ||
+                werr2 == WSAEADDRNOTAVAIL || werr2 == WSAEAFNOSUPPORT) {
+                /* 本机无对应协议栈路由（如无 IPv6）属正常情况，降级为 DEBUG 避免刷屏 */
+                traceEvent( TRACE_DEBUG,
+                            "sendto_reliable: unreachable %s (err=%d)",
+                            sock_to_cstr(sockbuf, dest), werr2 );
+            } else {
+                traceEvent( TRACE_WARNING,
+                            "sendto_reliable: failed to %s after %d/%d attempts (err=%d)",
+                            sock_to_cstr(sockbuf, dest), attempt, max_retry, werr2 );
+            }
 #else
-            traceEvent( TRACE_WARNING,
-                        "sendto_reliable: failed to %s after %d/%d attempts (%d: %s)",
-                        sock_to_cstr(sockbuf, dest), attempt, max_retry,
-                        errno, strerror(errno) );
+            if (errno == ENETUNREACH || errno == EHOSTUNREACH ||
+                errno == EADDRNOTAVAIL || errno == EAFNOSUPPORT) {
+                /* 本机无对应协议栈路由（如无 IPv6）属正常情况，降级为 DEBUG 避免刷屏 */
+                traceEvent( TRACE_DEBUG,
+                            "sendto_reliable: unreachable %s (%d: %s)",
+                            sock_to_cstr(sockbuf, dest), errno, strerror(errno) );
+            } else {
+                traceEvent( TRACE_WARNING,
+                            "sendto_reliable: failed to %s after %d/%d attempts (%d: %s)",
+                            sock_to_cstr(sockbuf, dest), attempt, max_retry,
+                            errno, strerror(errno) );
+            }
 #endif
             return -1;
         }
@@ -1116,6 +1132,21 @@ static int same_subnet(const n2n_sock_t *sock1, const n2n_sock_t *sock2) {
     return 0;
 }
 
+/** 获取本机 UDP 真实监听端口：优先使用已记录的 local_sock.port，
+ *  为 0 时通过 getsockname 动态读取，避免局域网探测包携带 port=0。 */
+static uint16_t get_local_udp_port( n2n_edge_t * eee )
+{
+    uint16_t local_port = eee->local_sock.port;
+    if ( local_port == 0 && eee->udp_sock != -1 ) {
+        struct sockaddr_in sa_local;
+        socklen_t sa_local_len = sizeof(sa_local);
+        if ( getsockname(eee->udp_sock, (struct sockaddr*)&sa_local, &sa_local_len) == 0 ) {
+            local_port = ntohs(sa_local.sin_port);
+        }
+    }
+    return local_port;
+}
+
 /** Dynamically find best local IP that matches peer's subnet by enumerating all interfaces.
  *  Returns 1 and fills best_ip if found, 0 if not found. */
 static int find_best_local_ip(n2n_edge_t * eee, const n2n_sock_t * peer_lan_sock, n2n_sock_t * best_ip) {
@@ -1178,8 +1209,8 @@ static int find_best_local_ip(n2n_edge_t * eee, const n2n_sock_t * peer_lan_sock
             
             if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET)
                 continue;
-            /* Skip loopback and n2n interface */
-            if (ifa->ifa_flags & IFF_LOOPBACK)
+            /* Skip down, loopback and n2n interface */
+            if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK))
                 continue;
             if (strncmp(ifa->ifa_name, "n2n", 3) == 0 || strncmp(ifa->ifa_name, "tun", 3) == 0)
                 continue;
@@ -1198,6 +1229,7 @@ static int find_best_local_ip(n2n_edge_t * eee, const n2n_sock_t * peer_lan_sock
                     continue;
                 /* Check if this IP matches peer's subnet */
                 n2n_sock_t candidate;
+                memset(&candidate, 0, sizeof(candidate));
                 candidate.family = AF_INET;
                 memcpy(candidate.addr.v4, &pAddr->sin_addr.s_addr, IPV4_SIZE);
                 if (same_subnet(&candidate, peer_lan_sock)) {
@@ -1718,19 +1750,71 @@ static void send_probe_ack( n2n_edge_t * eee,
 
 static int is_empty_ip_address( const n2n_sock_t * sock );
 
-/** One punch round: PROBE+REGISTER back-to-back at the peer's latest known
- *  address (IPv6 only when both sides have a usable IPv6, else IPv4). */
+/** 发送本轮 IPv4 候选（含同公网 IP 或同子网局域网真实端口补发） */
+static void punch_send_ipv4_candidates( n2n_edge_t * eee, struct peer_info * peer )
+{
+    if ( peer->sock.family == AF_INET && eee->udp_sock != -1 ) {
+        send_probe(eee, &peer->sock, peer->mac_addr);
+        send_register(eee, &peer->sock);
+    }
+
+    /* 仅对同公网 IP 或同子网候选顺带探测局域网真实端口，避免给纯公网对端增加额外发包 */
+    if ( eee->udp_sock != -1 &&
+         peer->num_sockets >= 2 &&
+         peer->sockets[1].family == AF_INET &&
+         peer->sockets[1].port != 0 &&
+         (peer->p2p_is_lan || peer->temp_local_sock_valid) )
+    {
+        if ( peer->sock.family != AF_INET ||
+             sock_equal(&peer->sockets[1], &peer->sock) != 0 )
+        {
+            if ( peer->temp_local_sock_valid ) {
+                send_register_with_local(eee, &peer->sockets[1], &peer->temp_local_sock);
+            } else {
+                send_register(eee, &peer->sockets[1]);
+            }
+        }
+    }
+}
+
+/** One punch round: 双栈时先发 IPv6，再错峰 100ms 补发 IPv4（避免 IPv4 抢跑）。 */
 static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
 {
     int we_have_ipv6 = (eee->own_ipv6.family == AF_INET6);
     int peer_has_ipv6 = (peer->sock6.family == AF_INET6 &&
                          !is_empty_ip_address(&peer->sock6));
+    int can_ipv4 = (peer->sock.family == AF_INET && eee->udp_sock != -1);
+
     if ( we_have_ipv6 && peer_has_ipv6 ) {
         send_probe(eee, &peer->sock6, peer->mac_addr);
         send_register(eee, &peer->sock6);
-    } else if ( peer->sock.family == AF_INET && eee->udp_sock != -1 ) {
-        send_probe(eee, &peer->sock, peer->mac_addr);
-        send_register(eee, &peer->sock);
+        if ( can_ipv4 ) {
+            /* IPv6 已先发，延迟 100ms 补发 IPv4 */
+            peer->punch_v4_due_ms = edge_now_ms() + PUNCH_IPV4_STAGGER_MS;
+        } else {
+            peer->punch_v4_due_ms = 0;
+        }
+    } else if ( can_ipv4 ) {
+        peer->punch_v4_due_ms = 0;
+        punch_send_ipv4_candidates(eee, peer);
+    }
+}
+
+/** 驱动双栈错峰等待期到期的 IPv4 补发（需在主循环 tick 中调用） */
+static void tick_punch_stagger( n2n_edge_t * eee )
+{
+    if ( eee->use_ws || !eee->pending_peers )
+        return;
+    uint64_t now_ms = edge_now_ms();
+    struct peer_info * scan = eee->pending_peers;
+    while ( scan ) {
+        if ( scan->punch_v4_due_ms > 0 && now_ms >= scan->punch_v4_due_ms ) {
+            scan->punch_v4_due_ms = 0;
+            if ( !scan->punch_failed ) {
+                punch_send_ipv4_candidates(eee, scan);
+            }
+        }
+        scan = scan->next;
     }
 }
 
@@ -1839,29 +1923,22 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
             continue;
         } else if ( scan->punch_failed )
         {
-            if ( scan->punch_retry_count >= 3 ) {
-                prev = scan;
-                scan = scan->next;
-                continue;
-            }
-            if ( (now - scan->punch_reset_time) > 40 )
+            /* 低频退避重试：20s -> 60s -> 120s，不永久放弃，网络切换后可自动恢复直连 */
+            int retry_cooldown = (scan->punch_retry_count < 3) ? 20 :
+                                 (scan->punch_retry_count < 6) ? 60 : 120;
+            if ( (now - scan->punch_reset_time) > retry_cooldown )
             {
-                scan->punch_retry_count++;
-                if ( scan->punch_retry_count >= 3 ) {
-                    traceEvent(TRACE_NORMAL, "Giving up on %s after %u punch retries, relay only",
-                               PEER_ID(mac_tmp, scan),
-                               scan->punch_retry_count);
-                    prev = scan;
-                    scan = scan->next;
-                    continue;
-                }
+                if ( scan->punch_retry_count < 255 )
+                    scan->punch_retry_count++;
                 scan->punch_failed = 0;
                 scan->punch_start_time = 0;
+                scan->punch_v4_due_ms = 0;
                 scan->lan_punch_done = 0;
                 scan->lan_punch_start = 0;
-                traceEvent(TRACE_INFO, "Retrying P2P punch for %s (attempt %u/3)",
+                traceEvent(TRACE_INFO, "Retrying P2P punch for %s (attempt %u, backoff %ds)",
                            PEER_ID(mac_tmp, scan),
-                           scan->punch_retry_count);
+                           scan->punch_retry_count,
+                           retry_cooldown);
                 start_punch(eee, scan);
             }
         }
@@ -2255,14 +2332,18 @@ void try_send_register_lan( n2n_edge_t * eee,
     int found = 0;
     
     /* Dynamically find best local IP that matches peer's subnet */
+    memset(&best_local_sock, 0, sizeof(best_local_sock));
     if (find_best_local_ip(eee, local_sock, &found_ip)) {
-        /* Found a better IP, prepare it with correct port */
-        best_local_sock.family = found_ip.family;
-        memcpy(best_local_sock.addr.v4, found_ip.addr.v4, IPV4_SIZE);
-        best_local_sock.port = eee->local_sock.port;  /* Use our own port */
-        found = 1;
-        traceEvent(TRACE_INFO, "Found better local IP %s for peer's subnet",
-                   sock_to_cstr(sockbuf, &best_local_sock));
+        /* 优先使用 local_sock.port，为 0 时动态读取 udp_sock 真实端口，避免携带 port=0 */
+        uint16_t local_port = get_local_udp_port(eee);
+        if (local_port != 0) {
+            best_local_sock.family = found_ip.family;
+            memcpy(best_local_sock.addr.v4, found_ip.addr.v4, IPV4_SIZE);
+            best_local_sock.port = local_port;
+            found = 1;
+            traceEvent(TRACE_INFO, "Found better local IP %s for peer's subnet",
+                       sock_to_cstr(sockbuf, &best_local_sock));
+        }
     }
 
     if ( NULL == scan ) {
@@ -2384,13 +2465,22 @@ void set_peer_operational( n2n_edge_t * eee,
         scan->p2p_est_time = scan->direct_seen;
         scan->punch_start_time = 0;
         scan->punch_failed = 0;
+        scan->punch_v4_due_ms = 0;
+        eee->cached_dst_valid = 0;
 
         if (memcmp(scan->mac_addr, scan->last_p2p_log_mac, N2N_MAC_SIZE) ||
             memcmp(peer, &scan->last_p2p_log_addr, sizeof(n2n_sock_t))) {
             char mac_buf[18];
             n2n_sock_str_t sockbuf;
-            traceEvent( TRACE_NORMAL, "P2P direct with %s at %s",
-                        PEER_ID(mac_buf, scan), sock_to_cstr( sockbuf, peer ) );
+            n2n_sock_str_t wanbuf;
+            n2n_sock_str_t lanbuf;
+            const char *wan_str = (scan->sockets[0].family != 0)
+                                ? sock_to_cstr(wanbuf, &scan->sockets[0]) : "none";
+            const char *lan_str = (scan->num_sockets >= 2 && scan->sockets[1].family != 0)
+                                ? sock_to_cstr(lanbuf, &scan->sockets[1]) : "none";
+            traceEvent( TRACE_NORMAL, "P2P direct with %s at %s (wan=%s lan=%s)",
+                        PEER_ID(mac_buf, scan), sock_to_cstr( sockbuf, peer ),
+                        wan_str, lan_str );
             memcpy(scan->last_p2p_log_mac, scan->mac_addr, N2N_MAC_SIZE);
             memcpy(&scan->last_p2p_log_addr, peer, sizeof(n2n_sock_t));
         }
@@ -2430,24 +2520,54 @@ void set_peer_operational( n2n_edge_t * eee,
         /* Peer not in pending_peers - check if already in known_peers (late REGISTER_ACK) */
         scan = find_peer_by_mac(eee->known_peers, mac);
         if (scan) {
-            /* Peer already operational. Check if we should upgrade to IPv4 (more reliable) */
+            /* 节点已在线，按活跃直连粘性与 30 秒切换冷却防抖处理延迟 REGISTER_ACK */
+            time_t now = n2n_now();
             int current_is_ipv6 = (scan->sock6.family == AF_INET6 && scan->sock.family == 0);
+            int current_is_ipv4 = (scan->sock.family == AF_INET && scan->sock6.family == 0);
             int new_is_ipv4 = (peer->family == AF_INET);
-            
+            int new_is_ipv6 = (peer->family == AF_INET6);
+            int direct_active = (scan->direct_seen > 0 && (now - scan->direct_seen) <= 20);
+            int in_cooldown = (scan->last_proto_switch > 0 && (now - scan->last_proto_switch) < 30);
+
             if (current_is_ipv6 && new_is_ipv4) {
-                /* Upgrade from IPv6 to IPv4 (better NAT traversal) */
-                scan->sock = *peer;
-                memset(&scan->sock6, 0, sizeof(n2n_sock_t));  /* Clear IPv6 completely */
-                scan->last_seen = n2n_now();
-                
-                traceEvent( TRACE_NORMAL, "P2P upgraded to IPv4 for %s at %s (was IPv6)",
+                if (direct_active || in_cooldown) {
+                    traceEvent( TRACE_DEBUG, "Ignoring redundant IPv4 REGISTER_ACK for %s (IPv6 %s)",
+                                macaddr_str(mac_buf, mac),
+                                direct_active ? "direct active" : "in switch cooldown" );
+                } else {
+                    /* IPv6 已失联且不在冷却期，平滑回退到 IPv4 */
+                    scan->sock = *peer;
+                    memset(&scan->sock6, 0, sizeof(n2n_sock_t));  /* 清空旧 IPv6 地址 */
+                    scan->last_seen = now;
+                    scan->direct_seen = now;
+                    scan->p2p_est_time = now;
+                    scan->last_proto_switch = now;
+                    eee->cached_dst_valid = 0;
+
+                    traceEvent( TRACE_NORMAL, "P2P fallback to IPv4 for %s at %s (was IPv6)",
+                                PEER_ID(mac_buf, scan),
+                                sock_to_cstr( sockbuf, peer ) );
+
+                    /* 补发 REGISTER 确认新的 IPv4 地址 */
+                    send_register( eee, peer );
+                }
+            } else if (new_is_ipv6 && (scan->direct_seen == 0 || (current_is_ipv4 && !direct_active)) && !in_cooldown) {
+                /* 当前处于未直连状态或 IPv4 已失联且不在冷却期，平滑切换到 IPv6 直连 */
+                scan->sock6 = *peer;
+                memset(&scan->sock, 0, sizeof(n2n_sock_t));
+                scan->last_seen = now;
+                scan->direct_seen = now;
+                scan->p2p_est_time = now;
+                scan->last_proto_switch = now;
+                eee->cached_dst_valid = 0;
+
+                traceEvent( TRACE_NORMAL, "P2P switched to IPv6 for %s at %s",
                             PEER_ID(mac_buf, scan),
                             sock_to_cstr( sockbuf, peer ) );
-                
-                /* Send REGISTER to confirm new address */
+
                 send_register( eee, peer );
             } else {
-                /* Already operational with same or better protocol - ignore duplicate REGISTER_ACK */
+                /* 已在活跃直连或处于防抖冷却期内，忽略冗余 REGISTER_ACK */
                 traceEvent( TRACE_DEBUG, "Ignoring duplicate REGISTER_ACK for %s (already operational via %s)",
                             macaddr_str(mac_buf, mac),
                             (scan->sock.family == AF_INET) ? "IPv4" : "IPv6" );
@@ -3720,8 +3840,8 @@ retry2:
                     send_packet2net(eee, eth_pkt, len);
             }
 
-            /* Drain more frames (TAP is non-blocking now) */
-            for (int _di = 0; _di < 7; _di++) {
+            /* 批量排空更多 TAP 帧（非阻塞），与 UDP 收包循环配额保持均衡 */
+            for (int _di = 0; _di < 63; _di++) {
                 ssize_t dlen = tuntap_read(&(eee->device), eth_pkt, N2N_PKT_BUF_SIZE);
                 if (dlen <= 0) break;
                 traceEvent(TRACE_DEBUG, "### Rx TAP packet (drain %d) for %s",
@@ -4662,26 +4782,62 @@ static void try_peer_lan_ipv4( n2n_edge_t * eee,
                                struct peer_info * pending,
                                const n2n_sock_t * ipv6_candidate )
 {
-    int same_lan = (aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                    lan_sock->family != 0 && lan_sock->port != 0 &&
-                    eee->my_public_sock.family == AF_INET &&
-                    pub_sock->family == AF_INET &&
-                    memcmp(eee->my_public_sock.addr.v4, pub_sock->addr.v4, IPV4_SIZE) == 0;
-    pending->p2p_is_lan = same_lan ? 1 : 0;
+    int has_lan = (aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
+                  lan_sock && lan_sock->family == AF_INET && lan_sock->port != 0;
+    int same_pub_ip = has_lan &&
+                      eee->my_public_sock.family == AF_INET &&
+                      pub_sock && pub_sock->family == AF_INET &&
+                      memcmp(eee->my_public_sock.addr.v4, pub_sock->addr.v4, IPV4_SIZE) == 0;
+    n2n_sock_t matched_local;
+    memset(&matched_local, 0, sizeof(matched_local));
+    int same_lan_net = has_lan && !same_pub_ip && find_best_local_ip(eee, lan_sock, &matched_local);
 
-    if (same_lan) {
-        n2n_sock_t lan = *lan_sock;
+    /* 仅当公网 IP 相同时才置为 p2p_is_lan 并走 LAN 优先等待阶段，
+     * 避免不同公网但恰好同内网段（如 192.168.1.x）的对端延迟公网打洞。 */
+    pending->p2p_is_lan = same_pub_ip ? 1 : 0;
+
+    if (has_lan) {
+        /* 保留对端真实内网端口供后续轮次探测，避免被公网映射端口覆盖 */
+        pending->sockets[1] = *lan_sock;
+        pending->num_sockets = 2;
+    }
+
+    /* 若本机 local_sock 未启用则直接从 udp_sock 读取真实绑定端口，避免携带 port=0 */
+    if (same_lan_net) {
+        uint16_t local_port = get_local_udp_port(eee);
+        if (local_port != 0) {
+            matched_local.port = local_port;
+            pending->temp_local_sock = matched_local;
+            pending->temp_local_sock_valid = 1;
+        } else {
+            same_lan_net = 0;
+        }
+    }
+
+    if (same_pub_ip) {
         n2n_sock_str_t lanbuf;
-        lan.port = pub_sock->port;
         traceEvent(TRACE_INFO, "Same public IP - trying LAN direct: %s",
-                   sock_to_cstr(lanbuf, &lan));
-        try_send_register_lan(eee, 1, pending->mac_addr, pub_sock, &lan);
+                   sock_to_cstr(lanbuf, lan_sock));
+        try_send_register_lan(eee, 1, pending->mac_addr, pub_sock, lan_sock);
+        if (pub_sock->port != 0 && pub_sock->port != lan_sock->port) {
+            n2n_sock_t lan_mapped = *lan_sock;
+            lan_mapped.port = pub_sock->port;
+            send_register(eee, &lan_mapped);
+        }
     } else {
         try_send_register(eee, 1, pending->mac_addr, &pending->sock);
-        if (pending->num_sockets >= 2 && pending->sockets[1].family != 0 && pending->sockets[1].port != 0) {
-            n2n_sock_t lan = pending->sockets[1];
-            lan.port = pending->sockets[0].port;
-            send_register(eee, &lan);
+        if (same_lan_net) {
+            /* 同子网但公网 IP 不同（双宽带/代理场景）：额外并发探测局域网真实端口 */
+            send_register_with_local(eee, lan_sock, &pending->temp_local_sock);
+            if (pub_sock && pub_sock->family == AF_INET &&
+                pub_sock->port != 0 && pub_sock->port != lan_sock->port)
+            {
+                n2n_sock_t lan_mapped = *lan_sock;
+                lan_mapped.port = pub_sock->port;
+                send_register_with_local(eee, &lan_mapped, &pending->temp_local_sock);
+            }
+        } else {
+            pending->temp_local_sock_valid = 0;
         }
     }
 
@@ -4708,16 +4864,44 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
     pending->punch_reset_time = 0;
     pending->punch_round = 0;
     pending->punch_round_time = 0;
+    pending->punch_v4_due_ms = 0;
     pending->lan_punch_start = 0;
     pending->lan_punch_done = 0;
+    /* 重置上一次的局域网候选状态，防止旧状态污染后续打洞轮次 */
+    pending->p2p_is_lan = 0;
+    pending->temp_local_sock_valid = 0;
     /* Drop stale LAN sockets[1] from a previous same-LAN phase; the LAN path rebuilds both. */
     pending->num_sockets = 1;
 
     if ( pending->sock6.family == AF_INET6 && eee->udp_sock6 != -1 &&
          eee->sn_ipv6_support )
     {
-        /* Dual-stack supernode: sock6 came from a real IPv6 registration. */
+        /* 保留局域网候选地址供后续错峰/轮次探测 */
+        int has_lan = (aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
+                      lan_sock && lan_sock->family == AF_INET && lan_sock->port != 0;
+        if ( has_lan ) {
+            n2n_sock_t matched_local;
+            memset(&matched_local, 0, sizeof(matched_local));
+            int same_pub_ip = eee->my_public_sock.family == AF_INET &&
+                              pub_sock && pub_sock->family == AF_INET &&
+                              memcmp(eee->my_public_sock.addr.v4, pub_sock->addr.v4, IPV4_SIZE) == 0;
+            pending->p2p_is_lan = same_pub_ip ? 1 : 0;
+            pending->sockets[1] = *lan_sock;
+            pending->num_sockets = 2;
+            if ( !same_pub_ip && find_best_local_ip(eee, lan_sock, &matched_local) ) {
+                uint16_t local_port = get_local_udp_port(eee);
+                if ( local_port != 0 ) {
+                    matched_local.port = local_port;
+                    pending->temp_local_sock = matched_local;
+                    pending->temp_local_sock_valid = 1;
+                }
+            }
+        }
+        /* 双栈错峰：首轮先发 IPv6，100ms 后由 tick_punch_stagger 补发 IPv4（避免 IPv4 抢跑） */
         try_send_register( eee, 1, pending->mac_addr, &pending->sock6 );
+        if ( pending->sock.family == AF_INET && eee->udp_sock != -1 ) {
+            pending->punch_v4_due_ms = edge_now_ms() + PUNCH_IPV4_STAGGER_MS;
+        }
     }
     else if ( pending->sock6.family == AF_INET6 && eee->udp_sock6 != -1 )
     {
@@ -5127,6 +5311,7 @@ process_n2n_packet:
                             *expected_sock = *orig_sender;
                             scan->sockets[0] = *orig_sender;
                             scan->last_seen = n2n_now();
+                            eee->cached_dst_valid = 0;
                             send_register(eee, orig_sender);
                         } else {
                             scan->last_seen = n2n_now();
@@ -7984,6 +8169,7 @@ static int run_loop(n2n_edge_t * eee )
         PEERS_LOCK(eee);
         /* WS mode disables P2P hole-punching, forces relay via supernode */
         if (!eee->use_ws) {
+            tick_punch_stagger(eee);
             check_punch_timeouts(eee, nowTime);
         }
         PEERS_UNLOCK(eee);

@@ -156,19 +156,33 @@ ssize_t decode_common( n2n_common_t * out,
 {
     size_t idx0=*idx;
     uint8_t dummy=0;
-    decode_uint8( &dummy, base, rem, idx );
+    if ( decode_uint8( &dummy, base, rem, idx ) == 0 )
+    {
+        return -1;
+    }
 
     if ( N2N_PKT_VERSION != dummy )
     {
         return -1;
     }
 
-    decode_uint8( &(out->ttl), base, rem, idx );
-    decode_uint16( &(out->flags), base, rem, idx );
+    if ( decode_uint8( &(out->ttl), base, rem, idx ) == 0 )
+    {
+        return -1;
+    }
+
+    if ( decode_uint16( &(out->flags), base, rem, idx ) == 0 )
+    {
+        return -1;
+    }
+
     out->pc = (n2n_pc_t) ( out->flags & N2N_FLAGS_TYPE_MASK );
     out->flags &= N2N_FLAGS_BITS_MASK;
 
-    decode_buf( out->community, N2N_COMMUNITY_SIZE, base, rem, idx );
+    if ( decode_buf( out->community, N2N_COMMUNITY_SIZE, base, rem, idx ) != N2N_COMMUNITY_SIZE )
+    {
+        return -1;
+    }
 
     return ((ssize_t) (*idx)) - (ssize_t) idx0;
 }
@@ -878,6 +892,19 @@ size_t decode_PEER_INFO( n2n_PEER_INFO_t * pkt,
         retval += decode_uint32( &pkt->assigned_ip, base, rem, idx );
     else
         pkt->assigned_ip = 0;
+    /* 可选 4 字节魔数扩展：旧 SN 不携带时保持为 0，非匹配魔数直接丢弃 */
+    if ( *rem >= 4 ) {
+        uint16_t em = 0;
+        uint8_t ef = 0, es = 0;
+        retval += decode_uint16( &em, base, rem, idx );
+        retval += decode_uint8( &ef, base, rem, idx );
+        retval += decode_uint8( &es, base, rem, idx );
+        if ( em == N2N_PEER_INFO_EXT_MAGIC ) {
+            pkt->ext_magic = em;
+            pkt->ext_flags = ef;
+            pkt->ext_subtype = es;
+        }
+    }
     return retval;
 }
 

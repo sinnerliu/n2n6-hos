@@ -49,6 +49,10 @@ typedef int socklen_t;
 #  include <pthread.h>
 #endif
 
+#ifdef __OHOS__
+extern int n2n_ohos_protect_fd(int fd);
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Internal constants                                                   */
 /* ------------------------------------------------------------------ */
@@ -145,6 +149,9 @@ static int get_default_gateway(struct in_addr *gw_addr)
     {
         int s = socket(AF_INET, SOCK_DGRAM, 0);
         if (s < 0) return -1;
+#ifdef __OHOS__
+        n2n_ohos_protect_fd(s);
+#endif
         struct sockaddr_in dst;
         memset(&dst, 0, sizeof(dst));
         dst.sin_family = AF_INET;
@@ -177,6 +184,9 @@ static void get_local_ip(char *buf, size_t buflen)
 
     int s = (int)socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) return;
+#ifdef __OHOS__
+    n2n_ohos_protect_fd(s);
+#endif
 
     struct sockaddr_in dst;
     memset(&dst, 0, sizeof(dst));
@@ -228,6 +238,9 @@ static int natpmp_map(uint16_t internal_port, uint16_t external_port,
 
     int sock = (int)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock < 0) return UPNP_ERR_SOCKET;
+#ifdef __OHOS__
+    n2n_ohos_protect_fd(sock);
+#endif
 
 #ifdef _WIN32
     {
@@ -263,7 +276,11 @@ static int natpmp_map(uint16_t internal_port, uint16_t external_port,
 
         fd_set fds;
         FD_ZERO(&fds);
-        FD_SET((unsigned)sock, &fds);
+#ifdef _WIN32
+        FD_SET((SOCKET)sock, &fds);
+#else
+        FD_SET(sock, &fds);
+#endif
         struct timeval tv;
         tv.tv_sec  = timeout_ms / 1000;
         tv.tv_usec = (timeout_ms % 1000) * 1000;
@@ -343,6 +360,9 @@ static int pcp_map(uint16_t internal_port, uint16_t external_port,
 
     int sock = (int)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock < 0) return UPNP_ERR_SOCKET;
+#ifdef __OHOS__
+    n2n_ohos_protect_fd(sock);
+#endif
 
 #ifdef _WIN32
     {
@@ -407,7 +427,11 @@ static int pcp_map(uint16_t internal_port, uint16_t external_port,
 
         fd_set fds;
         FD_ZERO(&fds);
-        FD_SET((unsigned)sock, &fds);
+#ifdef _WIN32
+        FD_SET((SOCKET)sock, &fds);
+#else
+        FD_SET(sock, &fds);
+#endif
         struct timeval tv;
         tv.tv_sec  = timeout_ms / 1000;
         tv.tv_usec = (timeout_ms % 1000) * 1000;
@@ -529,6 +553,9 @@ static int tcp_request(const char *host, uint16_t port,
 
     int sock = (int)socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (sock < 0) { freeaddrinfo(res); return UPNP_ERR_SOCKET; }
+#ifdef __OHOS__
+    n2n_ohos_protect_fd(sock);
+#endif
 
     /* Non-blocking connect with select() timeout so we don't hang on
      * unreachable gateways (e.g. after WiFi switch). */
@@ -558,7 +585,11 @@ static int tcp_request(const char *host, uint16_t port,
         /* Wait for connect to complete within timeout */
         fd_set wfds;
         FD_ZERO(&wfds);
-        FD_SET((unsigned)sock, &wfds);
+#ifdef _WIN32
+        FD_SET((SOCKET)sock, &wfds);
+#else
+        FD_SET(sock, &wfds);
+#endif
         struct timeval tv;
         tv.tv_sec  = UPNP_HTTP_TIMEOUT_SEC;
         tv.tv_usec = 0;
@@ -768,6 +799,9 @@ static int upnp_discover(void)
 
     int sock = (int)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock < 0) return UPNP_ERR_SOCKET;
+#ifdef __OHOS__
+    n2n_ohos_protect_fd(sock);
+#endif
 
     /* Bind SSDP socket to the local IP of the default route interface and
      * set IP_MULTICAST_IF so multicast M-SEARCH packets go out via the
@@ -826,7 +860,11 @@ static int upnp_discover(void)
     struct timeval tv;
 
     FD_ZERO(&fds);
-    FD_SET((unsigned)sock, &fds);
+#ifdef _WIN32
+    FD_SET((SOCKET)sock, &fds);
+#else
+    FD_SET(sock, &fds);
+#endif
     tv.tv_sec  = SSDP_TIMEOUT_MS / 1000;
     tv.tv_usec = (SSDP_TIMEOUT_MS % 1000) * 1000;
 
@@ -837,7 +875,11 @@ static int upnp_discover(void)
         if (extract_header(buf, "LOCATION:", location, sizeof(location)) == 0)
             break;
         FD_ZERO(&fds);
-        FD_SET((unsigned)sock, &fds);
+#ifdef _WIN32
+        FD_SET((SOCKET)sock, &fds);
+#else
+        FD_SET(sock, &fds);
+#endif
         tv.tv_sec  = 0;
         tv.tv_usec = 200000;
     }

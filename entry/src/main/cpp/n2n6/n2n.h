@@ -272,11 +272,13 @@ struct peer_info {
     time_t              last_probe_sent;   /* time last keepalive PROBE was sent */
     uint8_t             keepalive_fails;   /* consecutive keepalive failures */
     time_t              last_query_sent;   /* time last query_peer was sent, for rate-limiting */
-    uint8_t             punch_retry_count; /* number of punch retries, remove after max */
+    uint8_t             punch_retry_count; /* 打洞重试次数（用于低频退避冷却，防溢出封顶 255） */
     uint8_t             punch_round;       /* current 2s punch round (0-based), reset on start_punch */
     time_t              punch_round_time;  /* round anchor for the 2s punch cadence */
+    uint64_t            punch_v4_due_ms;   /* 双栈错峰：IPv4 补发时间戳（0=不延迟，>0=优先 IPv6 后延迟补发 IPv4） */
     time_t              direct_seen;       /* time of last direct P2P communication with this peer; 0=never */
     time_t              p2p_est_time;      /* time P2P was established (set_peer_operational); for transition grace */
+    time_t              last_proto_switch; /* 上次 IPv4/IPv6 协议栈切换时间（用于防抖冷却） */
     uint8_t             last_p2p_log_mac[N2N_MAC_SIZE]; /* per-peer P2P log dedup key */
     n2n_sock_t          last_p2p_log_addr;
     n2n_sock_t          temp_local_sock;   /* dynamically selected best local IP for this peer */
